@@ -399,6 +399,14 @@ class NetworkErrorTest(unittest.TestCase):
         self.assertEqual(self.sleeps, [10])
 
 
+# Fake keys. http.client shows a key with a line break in its error, so none of these may reach it.
+UNUSABLE_KEYS = ("sk-ant-fake-key\n", "sk-ant-fake-key\r", "sk-ant-fake-key\r\n", "sk-ant-\nfake-key",
+                 "\u201csk-ant-fake-key\u201d", "sk-ant-fake-key\xa0", "sk-ant-fake-key\t", "sk-ant-\x1bfake-key",
+                 "sk-ant-fake-key\x7f")
+UNUSABLE_KEY_ERROR = ("ANTHROPIC_API_KEY contains a line break or another character that can't be in a key. "
+                      "Copy the key again and set it without extra characters.")
+
+
 class ChatCallTest(unittest.TestCase):
     """Deck building offers the strict submit_decks tool; a chat turn sends its own prompt and no tools."""
     KEY = "sk-ant-dummy-chat-key"
@@ -506,6 +514,27 @@ class ChatCallTest(unittest.TestCase):
             self.assertNotIn(self.KEY, url + body)
         self.assertNotIn(self.KEY, self.out.getvalue() + self.err.getvalue())
 
+    def test_an_unusable_key_is_refused_before_any_request_and_never_shown(self):
+        history = [{"role": "user", "content": "hi"}]
+        for name, call in (("call_claude", lambda key: sealed_sim.call_claude(history, "model", key)),
+                           ("chat_turn", lambda key: sealed_sim.chat_turn(history, "S", "model", key))):
+            for key in UNUSABLE_KEYS:
+                with self.subTest(name, key=key):
+                    self.calls.clear()
+                    with self.assertRaises(sealed_sim.SimError) as cm:
+                        call(key)
+                    self.assertEqual(cm.exception.args, (UNUSABLE_KEY_ERROR,))
+                    # A chained exception could still hold the key.
+                    self.assertIsNone(cm.exception.__cause__)
+                    self.assertIsNone(cm.exception.__context__)
+                    self.assertEqual((self.calls, self.sleeps), ([], []))
+        self.assertEqual(self.out.getvalue() + self.err.getvalue(), "")
+
+    def test_a_key_of_any_printable_ascii_characters_is_sent_unchanged(self):
+        key = "".join(map(chr, range(0x20, 0x7f)))  # starts with a space
+        sealed_sim.call_claude([{"role": "user", "content": "hi"}], "model", key)
+        self.assertEqual([headers for _, _, headers, _ in self.calls], [{**self.HEADERS, "x-api-key": key}])
+
     def chat_plan(self):
         """A plan.json as write_decks saves it, plus stray keys the prompt must leave out."""
         return {"analysis": "Green is deep.", "player": "alice@example.com",
@@ -603,6 +632,20 @@ class DeckBuildingCliTest(TempDirTest):
         written = "".join(p.read_text(encoding="utf-8") for p in self.dir.rglob("*") if p.is_file())
         self.assertNotIn(self.KEY, json.dumps(self.calls[0][0]) + cm.exception.code
                          + self.out.getvalue() + self.err.getvalue() + written)
+
+    def test_an_unusable_key_ends_in_a_plain_message_without_a_request_or_the_key(self):
+        self.reply = {"content": []}
+        for key in UNUSABLE_KEYS:
+            with self.subTest(key=key), mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": key}):
+                self.calls.clear()
+                with self.assertRaises(SystemExit) as cm:
+                    self.run_build()
+                self.assertEqual(cm.exception.code, UNUSABLE_KEY_ERROR)
+                self.assertEqual(self.calls, [])
+        written = "".join(p.read_text(encoding="utf-8") for p in self.dir.rglob("*") if p.is_file())
+        shown = self.out.getvalue() + self.err.getvalue() + written
+        for part in ("sk-ant-", "fake-key"):
+            self.assertNotIn(part, shown)
 
     def test_manual_prompt_shows_the_strict_schema_but_not_the_strict_flag(self):
         self.run_build("--manual")

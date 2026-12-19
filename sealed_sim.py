@@ -339,6 +339,10 @@ def call_claude(messages, model, api_key, max_tokens=16000, system=SYSTEM_PROMPT
     still lack the call (find_tool_use raises SimError then). system is a string or a list of content
     blocks; tools=None or tool_choice=None leaves that key out of the request. To turn tools off, pass
     both as None."""
+    # http.client shows a header value it refuses in its error, so a bad key must never reach it.
+    if not (api_key.isascii() and api_key.isprintable()):
+        raise SimError("ANTHROPIC_API_KEY contains a line break or another character that can't be in a key. "
+                       "Copy the key again and set it without extra characters.")
     body = {"model": model, "max_tokens": max_tokens, "system": system}
     if tools is not None:
         body["tools"] = tools
