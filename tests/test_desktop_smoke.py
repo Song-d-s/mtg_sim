@@ -173,6 +173,8 @@ class DesktopTest(unittest.TestCase):
     def test_a_save_to_a_read_only_file_is_reported_and_undone(self):
         self.save_old_jar()
         self.ini.chmod(stat.S_IREAD)
+        if os.access(self.ini, os.W_OK):
+            self.skipTest("this user can write to read-only files")
         self.check_failed_save()
         self.ini.chmod(stat.S_IREAD | stat.S_IWRITE)
         self.saved().sync()  # a later automatic save must not bring the rejected values back
@@ -182,10 +184,10 @@ class DesktopTest(unittest.TestCase):
         self.save_old_jar()
         dialog = self.open_dialog()
         self.fill(dialog, "C:/new.jar", "C:/new", "claude-sonnet-5-5")
-        self.ini.chmod(stat.S_IREAD)
+        self.settings_class = FailingSettings
         self.press(dialog, OK, closes=False)
         self.press(dialog, OK, closes=False)
-        self.ini.chmod(stat.S_IREAD | stat.S_IWRITE)
+        self.settings_class = QSettings
         self.press(dialog, OK)
         self.assertEqual(self.shown(), ["C:/new.jar", "C:/new", "claude-sonnet-5-5"])
         self.assertEqual(self.on_disk(), {"forge_jar": "C:/new.jar", "matchup_folder": "C:/new",

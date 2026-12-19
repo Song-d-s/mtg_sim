@@ -63,6 +63,8 @@ uv run python -m desktop
 
 **File > Settings** has the Forge jar, the matchup folder (the parent folder that will hold one folder per matchup; pick one outside this repo) and the Claude model. They're kept for your user account, outside the repo (on Windows, in the registry under `HKEY_CURRENT_USER\Software\mtg_sim`). The API key comes from `ANTHROPIC_API_KEY`, so set that before you start the app. The app shows only whether it's set and never saves it.
 
+The app's two fonts, Cinzel and Cormorant Garamond, are included under the SIL Open Font License (`desktop/fonts`).
+
 ## Output (in the `run` folder)
 
 | File | What it is |
