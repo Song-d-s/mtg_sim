@@ -14,8 +14,9 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"  # before any Qt import: no test may
 try:
     from PySide6.QtCore import QPoint, QSettings, Qt
     from PySide6.QtGui import QAccessible, QColor, QFontDatabase, QFontInfo, QPalette, QTextDocument
-    from PySide6.QtWidgets import (QApplication, QComboBox, QDialogButtonBox, QLabel, QLineEdit, QPushButton,
-                                   QTabWidget, QVBoxLayout, QWidget)
+    from PySide6.QtWidgets import (QApplication, QComboBox, QDialogButtonBox, QLabel, QLineEdit, QListWidget,
+                                   QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QTableWidget,
+                                   QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 except ModuleNotFoundError as exc:
     if exc.name != "PySide6":  # a broken install must fail, not skip
         raise
@@ -137,7 +138,7 @@ class LookTest(unittest.TestCase):
 
     def test_python_m_desktop_applies_the_look(self):
         settings = QSettings(str(self.dir / "settings.ini"), QSettings.Format.IniFormat)
-        fake_app = mock.Mock(**{"exec.return_value": 0})
+        fake_app = mock.Mock(**{"exec.side_effect": lambda: app.closeAllWindows() or 0})
         with mock.patch("PySide6.QtWidgets.QApplication", return_value=fake_app), \
                 mock.patch("PySide6.QtCore.QSettings", return_value=settings), self.assertRaises(SystemExit):
             runpy.run_module("desktop", run_name="__main__")
@@ -227,6 +228,10 @@ class LookTest(unittest.TestCase):
             pairs["bright_gold", f"selected on {name}"] = rgb(colors["bright_gold"]), selected
             pairs["text", f"error on {name}"] = rgb(colors["text"]), error
             pairs["error_icon", f"error on {name}"] = rgb(colors["error_icon"]), error
+            notice = flatten(colors["notice_fill"], surfaces[name])
+            pairs["text", f"notice on {name}"] = rgb(colors["text"]), notice
+            pairs["bright_gold", f"notice on {name}"] = rgb(colors["bright_gold"]), notice
+        pairs["done", "panel"] = rgb(colors["done"]), surfaces["panel"]
         pairs["on_gold", "gold"] = rgb(colors["on_gold"]), rgb(colors["gold"])
         pairs |= {("mana_text", name): (rgb(colors["mana_text"]), rgb(color)) for name, color in look.MANA.items()}
         for names, (text, behind) in pairs.items():
@@ -235,8 +240,9 @@ class LookTest(unittest.TestCase):
         self.assertEqual(app.palette().color(QPalette.ColorRole.PlaceholderText).getRgb()[:3], rgb(SECONDARY))
 
     def test_the_windows_have_the_designs_colors(self):
-        window, dialog = self.open_window(), self.open_dialog()
-        panel = window.forge_jar.parentWidget()
+        window = self.open_window()
+        panel = window.list.message
+        dialog = self.open_dialog()
         ok, cancel = self.button(dialog, OK), self.button(dialog, CANCEL)
         for top in (window, dialog):
             self.assert_color(self.color_at(top, -2, top.height() // 2), BACKGROUND)
@@ -246,7 +252,7 @@ class LookTest(unittest.TestCase):
         self.assert_color(self.color_at(panel, panel.width() // 2, 5), PANEL)
         self.assert_line(self.color_at(panel, panel.width() // 2, 0), GOLD, 0.42, PANEL)
         self.assertNotEqual(self.color_at(panel, 1, 1), self.color_at(panel, panel.width() // 2, 5))  # rounded
-        for field in (window.matchup_folder, dialog.matchup_folder, dialog.model):
+        for field in (dialog.matchup_folder, dialog.model):
             self.assert_color(self.color_at(field, 20, 3), FIELD)
             self.assert_line(self.color_at(field, 20, -1), GOLD, 0.24, FIELD)
         for button in (cancel, dialog.forge_jar_browse):
@@ -299,26 +305,88 @@ class LookTest(unittest.TestCase):
                 label = look.mana_symbol(symbol)
                 self.show_widgets(label)
                 self.assertEqual((label.text(), label.width(), label.height()), (symbol, 20, 20))
+                self.assertGreaterEqual(label.width() - 2, label.fontMetrics().horizontalAdvance(symbol))
                 self.assertEqual(label.textFormat(), Qt.TextFormat.PlainText)  # card data, never markup
                 self.assert_color(self.color_at(label, 10, 2), color)
                 self.assert_color(self.color_at(label, 0, 0), BACKGROUND)
                 self.assertLess(max(min(self.colors_in(label))), 40)
 
+    def test_mana_symbols_are_spoken_and_long_ones_fit(self):
+        for symbol, spoken in (("W", "white"), ("C", "colorless"), ("3", "3"), ("X", "X"), ("16", "16"),
+                               ("W/U", "white or blue"), ("2/R", "2 or red"), ("G/U/P", "green or blue or 2 life")):
+            with self.subTest(symbol):
+                label = look.mana_symbol(symbol)
+                self.show_widgets(label)
+                self.assertEqual(label.accessibleName(), spoken)
+                self.assertGreaterEqual(label.width() - 2, label.fontMetrics().horizontalAdvance(symbol))
+        cost = look.ManaCost("{3}{W}{W} // {X}{U}")
+        self.assertEqual([label.text() for label in cost.findChildren(QLabel)], ["3", "W", "W", "//", "X", "U"])
+        self.assertEqual(cost.accessibleName(), "3, white, white, or, X, blue")
+        self.assertEqual(look.ManaCost("?").findChildren(QLabel), [])  # a card Scryfall doesn't know
+
+    # Lists, tables and progress
+
+    def test_the_selected_row_is_bright_gold_and_keeps_its_color_without_focus(self):
+        table, rows = QTableWidget(2, 1), QListWidget()
+        table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        for i in range(2):
+            table.setItem(i, 0, QTableWidgetItem("HHHH"))
+        rows.addItems(["HHHH", "HHHH"])
+        other = QLineEdit()
+        for view in (table, rows):
+            view.setProperty("look", "panel")
+        self.show_widgets(table, rows, other).activateWindow()
+        for view in (table, rows):
+            view.setCurrentIndex(view.model().index(0, 0))
+            for focused in (view, other):
+                with self.subTest(view=type(view).__name__, focused=focused is view):
+                    focused.setFocus()
+                    app.processEvents()
+                    entries = view.viewport()
+                    selected, plain = (view.visualRect(view.model().index(row, 0)) for row in (0, 1))
+                    self.assert_color(self.color_at(entries, selected.right() - 8, selected.center().y()),
+                                      blend(GOLD, 0.18, rgb(PANEL)))
+                    self.assert_color(self.color_at(entries, plain.right() - 8, plain.center().y()), PANEL)
+                    colors = self.colors_in(entries)
+                    self.assertTrue(any(max(abs(a - b) for a, b in zip(color, rgb(BRIGHT_GOLD))) <= 4
+                                        for color in colors))
+                    self.assertIn(rgb(TEXT), colors)
+
+    def test_the_space_in_a_scrolling_panel_has_the_panels_color(self):
+        area = QScrollArea(widgetResizable=True)
+        area.setProperty("look", "panel")
+        area.setWidget(QWidget())
+        self.show_widgets(area)
+        self.assert_color(self.color_at(area, area.width() // 2, area.height() // 2), PANEL)
+
+    def test_a_busy_progress_bar_is_gold_on_a_dark_track(self):
+        bar = QProgressBar(maximum=0)
+        self.show_widgets(bar)
+        self.assertEqual(bar.height(), 8)
+        colors = self.colors_in(bar)
+        self.assertTrue(any(max(abs(a - b) for a, b in zip(color, rgb("#2a201a"))) <= 2 for color in colors), colors)
+        self.assertEqual(bar.text(), "")
+
     # Controls
 
     def test_fields_and_buttons_are_36_pixels_tall(self):
-        window, dialog = self.open_window(), self.open_dialog()
-        controls = [window.forge_jar, window.matchup_folder, window.model, dialog.forge_jar, dialog.matchup_folder,
-                    dialog.model, *dialog.findChildren(QPushButton)]
-        self.assertEqual([control.height() for control in controls], [36] * 10)
+        self.open_window()
+        dialog = self.open_dialog()
+        controls = [dialog.forge_jar, dialog.matchup_folder, dialog.model, *dialog.findChildren(QPushButton)]
+        self.assertEqual([control.height() for control in controls], [36] * 7)
 
     def test_keyboard_focus_is_visible_on_every_control(self):
-        combo, main, tabs = QComboBox(), QPushButton("OK"), QTabWidget()
+        combo, main, tabs, back = QComboBox(), QPushButton("OK"), QTabWidget(), QPushButton("‹")
         main.setProperty("look", "main")
+        back.setProperty("look", "back")
+        panels = {"table": QTableWidget(1, 1), "deck list": QListWidget(), "scroll area": QScrollArea()}
+        for panel in panels.values():
+            panel.setProperty("look", "panel")
         tabs.addTab(QWidget(), "Decks")
         bar = tabs.tabBar()
         controls = {"field": QLineEdit(), "button": QPushButton("Cancel"), "main button": main,
-                    "editable list": QComboBox(editable=True), "list": combo, "tab": bar}
+                    "editable list": QComboBox(editable=True), "list": combo, "tab": bar,
+                    "back button": back, "notes": QPlainTextEdit(), **panels}
         other = QLineEdit()
         page = self.show_widgets(other, *(tabs if control is bar else control for control in controls.values()))
         page.activateWindow()
@@ -368,7 +436,7 @@ class LookTest(unittest.TestCase):
     def test_a_failed_save_shows_the_error_style(self):
         self.settings_class = FailingSettings
         dialog = self.open_dialog()
-        error = dialog.save_error
+        error = dialog.error
         self.assertFalse(error.isVisible())
         self.button(dialog, OK).click()
         app.processEvents()
@@ -381,6 +449,16 @@ class LookTest(unittest.TestCase):
         self.assert_line(self.color_at(error, -10, 0), "#d26a4b", 0.6, fill)
         self.assertIn(rgb(ERROR_ICON), self.colors_in(error))
         self.assertIn(rgb(TEXT), self.colors_in(error))
+
+    def test_a_notice_is_gold(self):
+        notice = look.NoticeLabel("HHHH <b>")
+        self.show_widgets(notice)
+        self.assertEqual(notice.textFormat(), Qt.TextFormat.PlainText)
+        fill = QColor(*blend(GOLD, 0.12, rgb(BACKGROUND)))
+        self.assert_color(self.color_at(notice, -10, 5), fill.name())
+        self.assert_line(self.color_at(notice, -10, 0), GOLD, 0.42, fill)
+        self.assertIn(rgb(BRIGHT_GOLD), self.colors_in(notice))
+        self.assertIn(rgb(TEXT), self.colors_in(notice))
 
 
 if __name__ == "__main__":

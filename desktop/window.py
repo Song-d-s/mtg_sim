@@ -1,17 +1,22 @@
-"""The desktop app's main window and its settings dialog."""
-import os
+"""The desktop app's main window with the list of matchups, and its dialogs."""
+from datetime import datetime
 
-from PySide6.QtCore import QSettings, Qt
-from PySide6.QtGui import QAccessible, QAccessibleAnnouncementEvent
-from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
-                               QLineEdit, QMainWindow, QPushButton, QVBoxLayout, QWidget)
+from PySide6.QtCore import QSettings, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
+                               QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox,
+                               QPlainTextEdit, QPushButton, QSizePolicy, QStackedWidget, QTableWidget,
+                               QTableWidgetItem, QVBoxLayout, QWidget)
 
 import sealed_sim
-from desktop import look
+from desktop import look, matchups
+from desktop.matchup_page import Build, MatchupPage, has_key, heading, key_notice
+from sealed_sim import SimError
 
 
 def add_row(form, title, field, line=None):
-    """Add a field with its label above it. line is the layout the field is in, if it shares its line."""
+    """Add a field with its label above it. line is the layout the field is in, if it shares its line.
+    Returns the row's layout, for anything below the field."""
     label = QLabel(title)
     label.setBuddy(field)
     row = QVBoxLayout(spacing=4)
@@ -21,68 +26,78 @@ def add_row(form, title, field, line=None):
     else:
         row.addWidget(field)
     form.addLayout(row)
+    return row
 
 
-class SettingsDialog(QDialog):
+class FormDialog(QDialog):
+    """A dialog with a heading, fields, an error message, and a bar with the main button and Cancel."""
+
+    def __init__(self, title, parent):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setWindowTitle(title)
+        self.resize(600, 0)  # not a minimum width: that would keep the dialog from growing for an error
+        layout = QVBoxLayout(self, spacing=0)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.form = QVBoxLayout(spacing=16)
+        self.form.setContentsMargins(24, 20, 24, 20)
+        layout.addLayout(self.form)
+        self.form.addWidget(look.Heading(title))
+        self.error = look.ErrorLabel()
+        self.error.hide()
+
+    def add_path(self, title, path, browse, name=None):
+        """Add a path field with a Browse button, which is named after the title or name. Returns both and the row."""
+        edit, button = QLineEdit(path), QPushButton("Browse...")
+        button.setAccessibleName(f"Browse for {name or title.replace('&', '').rstrip(':')}")
+        button.clicked.connect(lambda: edit.setText(browse(edit.text()) or edit.text()))  # "" when cancelled
+
+        line = QHBoxLayout(spacing=8)
+        line.addWidget(edit)
+        line.addWidget(button)
+        return edit, button, add_row(self.form, title, edit, line)
+
+    def finish(self):
+        """Add the error message and the buttons, below the fields. Returns the main button."""
+        self.form.addWidget(self.error)
+        self.form.addStretch()
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        main = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        main.setProperty("look", "main")
+        buttons.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)  # or the stylesheet's button bar isn't drawn
+        buttons.setContentsMargins(24, 16, 24, 16)
+        buttons.layout().setSpacing(8)
+        self.layout().addWidget(buttons)
+        return main
+
+
+class SettingsDialog(FormDialog):
     """Edits the saved settings: OK saves them, Cancel discards the changes."""
 
     def __init__(self, new_settings, parent):
-        super().__init__(parent)
+        super().__init__("Settings", parent)
         self.new_settings = new_settings
         settings = new_settings()
-        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        self.setWindowTitle("Settings")
-        self.resize(600, 0)  # not a minimum width: that would keep the dialog from growing for save_error
-        layout = QVBoxLayout(self, spacing=0)
-        layout.setContentsMargins(0, 0, 0, 0)
-        form = QVBoxLayout(spacing=16)
-        form.setContentsMargins(24, 20, 24, 20)
-        layout.addLayout(form)
-        form.addWidget(look.Heading("Settings"))
-
-        self.forge_jar, self.forge_jar_browse = self.add_path(
-            form, "&Forge jar:", settings.value("forge_jar", "", str),
+        self.forge_jar, self.forge_jar_browse, _ = self.add_path(
+            "&Forge jar:", settings.value("forge_jar", "", str),
             lambda path: QFileDialog.getOpenFileName(self, "Forge jar", path, "Forge (*.jar *.exe);;All files (*)")[0])
-        self.matchup_folder, self.matchup_folder_browse = self.add_path(
-            form, "Matchup f&older:", settings.value("matchup_folder", "", str),
+        self.matchup_folder, self.matchup_folder_browse, _ = self.add_path(
+            "Matchup f&older:", settings.value("matchup_folder", "", str),
             lambda path: QFileDialog.getExistingDirectory(self, "Matchup folder", path))
 
         self.model = QComboBox(editable=True)
         self.model.setCompleter(None)  # it would turn a typed claude-sonnet-5 into claude-sonnet-5-5
         self.model.addItems([sealed_sim.DEFAULT_MODEL, "claude-sonnet-5-5"])
         self.model.setCurrentText(settings.value("model", sealed_sim.DEFAULT_MODEL, str))
-        add_row(form, "Claude &model:", self.model)
+        add_row(self.form, "Claude &model:", self.model)
 
         # Only whether the key is set: its value is never shown or saved.
-        self.api_key = QLabel("ANTHROPIC_API_KEY is set" if os.environ.get("ANTHROPIC_API_KEY") else
-                              "ANTHROPIC_API_KEY is not set. Set it, then restart the app.")
-        self.api_key.setProperty("look", "secondary")
-        add_row(form, "API key:", self.api_key)
-
-        self.save_error = look.ErrorLabel()
-        self.save_error.hide()
-        form.addWidget(self.save_error)
-        form.addStretch()
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setProperty("look", "main")
-        buttons.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)  # or the stylesheet's button bar isn't drawn
-        buttons.setContentsMargins(24, 16, 24, 16)
-        buttons.layout().setSpacing(8)
-        layout.addWidget(buttons)
-
-    def add_path(self, form, title, path, browse):
-        """Add a path field with a Browse button."""
-        edit, button = QLineEdit(path), QPushButton("Browse...")
-        button.setAccessibleName(f"Browse for {title.replace('&', '').rstrip(':')}")
-        button.clicked.connect(lambda: edit.setText(browse(edit.text()) or edit.text()))  # "" when cancelled
-
-        line = QHBoxLayout(spacing=8)
-        line.addWidget(edit)
-        line.addWidget(button)
-        add_row(form, title, edit, line)
-        return edit, button
+        self.api_key = look.plain_label("ANTHROPIC_API_KEY is set" if has_key() else
+                                        "ANTHROPIC_API_KEY is not set. Set it, then restart the app.", "secondary")
+        add_row(self.form, "API key:", self.api_key)
+        self.finish()
 
     def accept(self):
         settings = self.new_settings()  # a new one for each try: a QSettings never forgets its first error
@@ -101,44 +116,288 @@ class SettingsDialog(QDialog):
                 settings.remove(key)
             else:
                 settings.setValue(key, value)
-        self.save_error.setText("Your settings couldn't be saved.\n"
-                                "Press OK to try again, or Cancel to discard your changes.")
-        self.save_error.show()
-        QAccessible.updateAccessibility(QAccessibleAnnouncementEvent(self.save_error, self.save_error.text()))
+        self.error.show_error("Your settings couldn't be saved.\n"
+                              "Press OK to try again, or Cancel to discard your changes.")
+
+
+class MatchupDialog(FormDialog):
+    """Asks for a matchup's name, pools and notes. Build decks saves them in its folder, self.path.
+    For a matchup that has its folder already, path is that folder and the name is fixed."""
+
+    def __init__(self, folder, path, parent):
+        super().__init__("Change pools or notes" if path else "New matchup", parent)
+        self.folder, self.path = folder, path
+        self.problems = {}  # {field: what's wrong with it}
+        setup = matchups.read_setup(path) if path else matchups.SETUP
+        if not has_key():
+            self.form.addWidget(key_notice())
+        self.name = QLineEdit(path.name if path else "", readOnly=bool(path))
+        add_row(self.form, "&Name", self.name).addWidget(look.plain_label("Also the name of its folder", "small"))
+        self.my_pool, self.my_count = self.add_pool("My &pool", "my pool", setup["my_pool"])
+        self.opponent_pool, self.opponent_count = self.add_pool("&Opponent's pool", "the opponent's pool",
+                                                                setup["opponent_pool"])
+        self.notes = QPlainTextEdit(setup["notes"], tabChangesFocus=True)
+        self.notes.setFixedHeight(76)
+        add_row(self.form, "No&tes for Claude (optional)", self.notes)
+        self.build_button = self.finish()
+        self.build_button.setText("Build decks")
+        self.build_button.setEnabled(has_key())
+        if path:
+            self.count_pools()
+            self.show_problems()
+
+    def add_pool(self, title, name, path):
+        edit, button, row = self.add_path(title, path, lambda path: QFileDialog.getOpenFileName(
+            self, title.replace("&", ""), path, "Pools (*.csv *.txt);;All files (*)")[0], name)
+        edit.setPlaceholderText("CSV export or a list like 2 Serra Angel")
+        count = look.plain_label("", "small")
+        row.addWidget(count)
+        edit.textChanged.connect(count.clear)
+        edit.editingFinished.connect(self.check_pools)
+        button.clicked.connect(self.check_pools)  # after add_path's own, which fills the field
+        return edit, count
+
+    def check_pools(self):
+        """Read the pools, once no mouse button is down: a message makes the dialog grow, and that would move the
+        button being clicked."""
+        if QApplication.mouseButtons():
+            QTimer.singleShot(50, self, self.check_pools)
+            return
+        self.count_pools()
+        self.show_problems()
+
+    def count_pools(self):
+        """Show how many cards each pool file lists, and note what's wrong with it. An empty field is fine for now."""
+        for field, count in ((self.my_pool, self.my_count), (self.opponent_pool, self.opponent_count)):
+            self.problems.pop(field, None)
+            if field.text():
+                try:
+                    count.setText(matchups.cards(matchups.count_cards(field.text())))
+                except SimError as error:
+                    self.problems[field] = str(error)
+
+    def show_problems(self):
+        self.error.show_error("\n".join(self.problems.values()))
+
+    def accept(self):
+        path, self.problems = self.path, {}
+        if not path:
+            try:
+                path = matchups.new_path(self.folder, self.name.text())
+            except SimError as error:
+                self.problems[self.name] = str(error)
+        self.count_pools()
+        for field, whose in ((self.my_pool, "your"), (self.opponent_pool, "the opponent's")):
+            if not field.text():
+                self.problems[field] = f"Choose {whose} pool."
+        if not self.problems:
+            try:
+                if not self.path:
+                    path.mkdir()
+                    self.path = path
+                    self.name.setReadOnly(True)  # if saving fails below, the next try uses this folder
+                matchups.save_setup(path, my_pool=self.my_pool.text(), opponent_pool=self.opponent_pool.text(),
+                                    notes=self.notes.toPlainText())
+                super().accept()
+                return
+            except OSError as error:
+                self.problems[self.name] = matchups.explain(error)
+        self.show_problems()
+        next(iter(self.problems)).setFocus()
+
+
+class MatchupList(QWidget):
+    """The first screen: a row for each matchup, or what to do first."""
+    opened = Signal(object)  # a matchup's folder
+
+    def __init__(self):
+        super().__init__()
+        body = QWidget(maximumWidth=1120)
+        QHBoxLayout(self).addWidget(body)
+        self.layout().setContentsMargins(0, 0, 0, 0)
+        layout = QVBoxLayout(body, spacing=16)
+        layout.setContentsMargins(24, 16, 24, 32)
+        self.new_button = QPushButton("New matchup")
+        self.new_button.setProperty("look", "main")
+        top = QHBoxLayout()
+        top.addWidget(heading("Matchups", "page"))
+        top.addStretch()
+        top.addWidget(self.new_button)
+        layout.addLayout(top)
+
+        self.message = QFrame(sizePolicy=QSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum))
+        self.message.setProperty("look", "panel")
+        self.message_title, self.message_text = heading("", "message"), look.plain_label("")
+        self.settings_button = QPushButton("Open settings")
+        self.settings_button.setProperty("look", "main")
+        column = QVBoxLayout(self.message, spacing=12)
+        column.setContentsMargins(32, 28, 32, 28)
+        column.addWidget(self.message_title)
+        column.addWidget(self.message_text)
+        column.addWidget(self.settings_button, 0, Qt.AlignmentFlag.AlignLeft)
+        layout.addWidget(self.message)
+
+        self.paths = []  # each row's folder
+        self.table = QTableWidget(0, 4, accessibleName="Matchups", showGrid=False, tabKeyNavigation=False,
+                                  editTriggers=QAbstractItemView.EditTrigger.NoEditTriggers,
+                                  selectionBehavior=QAbstractItemView.SelectionBehavior.SelectRows,
+                                  selectionMode=QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setProperty("look", "panel")
+        self.table.setHorizontalHeaderLabels(["Name", "Status", "Latest win rate", "Last changed"])
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.table.horizontalHeader().setHighlightSections(False)
+        self.table.horizontalHeader().sectionResized.connect(
+            lambda column, old, width: column == 2 and self.fit_rows(width))
+        self.table.verticalHeader().hide()
+        self.table.cellActivated.connect(lambda row, column: self.opened.emit(self.paths[row]))  # Enter, double-click
+        self.table.cellClicked.connect(lambda row, column: column or self.opened.emit(self.paths[row]))  # the name
+        layout.addWidget(self.table, 1)
+        layout.addStretch()
+
+    def refresh(self, folder):
+        """Read the matchup folder again. The same matchup stays selected."""
+        rows, title, text = [], "No matchups yet", "Press New matchup to build decks for your first one."
+        usable = bool(folder)
+        if not folder:
+            title = "Choose a matchup folder first"
+            text = "Each matchup gets its own folder inside it, with the decks and the results."
+        else:
+            try:
+                rows = matchups.list_matchups(folder, datetime.now())
+            except SimError as error:
+                usable, title, text = False, "Check the matchup folder", f"{error} Choose another one in the settings."
+        self.new_button.setEnabled(usable)
+        self.message_title.setText(title)
+        self.message_text.setText(text)
+        self.settings_button.setVisible(not usable)
+        self.message.setVisible(not rows)
+        self.table.setVisible(bool(rows))
+
+        selected = self.paths[self.table.currentRow()] if self.table.currentRow() >= 0 else None
+        self.paths = [row.path for row in rows]
+        self.table.setRowCount(0)
+        self.table.setRowCount(len(rows))
+        for i, row in enumerate(rows):
+            for column, value, color in ((0, row.path.name, "bright_gold"), (1, row.status, "text"),
+                                         (2, "" if row.pair else "No result", "secondary"), (3, row.changed, "text")):
+                item = QTableWidgetItem(value)
+                item.setForeground(QColor(look.COLORS[color]))
+                self.table.setItem(i, column, item)
+            if row.pair:
+                rate = f"{row.win_rate:.1%}"
+                self.table.item(i, 2).setData(Qt.ItemDataRole.AccessibleTextRole, f"{rate}, {row.pair}")
+                cell = QWidget()
+                lines = QVBoxLayout(cell, spacing=0)
+                lines.setContentsMargins(0, 8, 0, 8)
+                lines.addWidget(look.plain_label(rate))
+                lines.addWidget(look.plain_label(row.pair, "small"))
+                self.table.setCellWidget(i, 2, cell)
+        self.fit_rows(self.table.columnWidth(2))
+        if rows:
+            self.table.setCurrentCell(self.paths.index(selected) if selected in self.paths else 0, 0)
+
+    def fit_rows(self, width):
+        """Make each row as high as its win rate needs in a column this wide. The pair's names wrap in a narrow one."""
+        for i in range(self.table.rowCount()):
+            cell = self.table.cellWidget(i, 2)
+            # The stylesheet keeps 12 pixels free on both sides of a cell, and one below it for the row's line.
+            self.table.setRowHeight(i, cell.layout().heightForWidth(width - 24) + 1 if cell else 37)
 
 
 class MainWindow(QMainWindow):
-    """Shows the saved settings; File > Settings changes them. new_settings opens the settings store."""
+    """The list of matchups, or the open matchup. new_settings opens the settings store; build makes the decks."""
 
-    def __init__(self, new_settings):
+    def __init__(self, new_settings, build=sealed_sim.build_decks):
         super().__init__()
         self.new_settings = new_settings
+        self.build = build
+        self.building = None  # the Build that is running; only one at a time
+        self.errors = {}  # {matchup folder: what went wrong in its last build}, while the app runs
+        self.leaving = False
         self.setWindowTitle("Sealed deck sim")
         self.setMinimumWidth(560)
+        self.resize(QSize(1280, 760).boundedTo(self.screen().availableSize()))
         self.settings_action = self.menuBar().addMenu("&File").addAction("&Settings...", self.open_settings)
+        self.page = None  # the open matchup
+        self.list = MatchupList()
+        self.list.new_button.clicked.connect(lambda: self.edit_matchup(None))
+        self.list.settings_button.clicked.connect(self.open_settings)
+        self.list.opened.connect(self.open_matchup)
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.list)
+        self.setCentralWidget(self.stack)
+        self.show_list()
 
-        body, panel = QWidget(), QFrame()
-        layout = QVBoxLayout(body)
-        layout.setContentsMargins(16, 14, 16, 16)
-        layout.addWidget(panel)
-        panel.setProperty("look", "panel")
-        form = QVBoxLayout(panel, spacing=16)
-        form.setContentsMargins(20, 16, 20, 22)
-        self.forge_jar, self.matchup_folder, self.model = (QLineEdit(readOnly=True) for _ in range(3))
-        add_row(form, "Forge jar:", self.forge_jar)
-        add_row(form, "Matchup folder:", self.matchup_folder)
-        add_row(form, "Claude model:", self.model)
-        form.addStretch()
-        self.setCentralWidget(body)
-        self.show_settings()
-
-    def show_settings(self):
-        settings = self.new_settings()
-        self.forge_jar.setText(settings.value("forge_jar", "", str) or "Not set")
-        self.matchup_folder.setText(settings.value("matchup_folder", "", str) or "Not set")
-        self.model.setText(settings.value("model", sealed_sim.DEFAULT_MODEL, str))
+    def matchup_folder(self):
+        return self.new_settings().value("matchup_folder", "", str).strip()
 
     def open_settings(self):
         dialog = SettingsDialog(self.new_settings, self)
-        dialog.accepted.connect(self.show_settings)
+        dialog.accepted.connect(lambda: self.list.refresh(self.matchup_folder()))
         dialog.open()
+
+    def show_page(self, page):
+        """Show a matchup's page, or with None the list."""
+        old, self.page = self.page, page
+        if page:
+            self.stack.addWidget(page)
+        self.stack.setCurrentWidget(page or self.list)
+        if old:
+            self.stack.removeWidget(old)
+            old.deleteLater()  # not now: one of its buttons may have been the click that brought us here
+
+    def show_list(self):
+        self.list.refresh(self.matchup_folder())
+        self.show_page(None)
+        self.list.table.setFocus()
+
+    def open_matchup(self, path, building=False):
+        page = MatchupPage(path, self.errors.get(path, ""), building)
+        page.back.connect(self.show_list)
+        page.build.connect(lambda: self.start_build(path))
+        page.change.connect(lambda: self.edit_matchup(path))
+        self.show_page(page)
+        page.setFocus()
+
+    def edit_matchup(self, path):
+        """Ask for a matchup's pools and notes, then build its decks. path is None for a new matchup."""
+        dialog = MatchupDialog(self.matchup_folder(), path, self)
+        dialog.accepted.connect(lambda: self.start_build(dialog.path))
+        dialog.open()
+
+    def start_build(self, path):
+        self.errors.pop(path, None)
+        self.open_matchup(path, building=True)
+        self.building = Build()
+        self.building.step.connect(self.page.show_step)
+        self.building.finished.connect(self.finish_build)
+        self.building.start(self.build, path, self.new_settings().value("model", sealed_sim.DEFAULT_MODEL, str))
+
+    def finish_build(self, error):
+        self.building = None
+        path = self.page.path  # still the matchup being built: nothing leaves its page during a build
+        if error:
+            self.errors[path] = error
+        self.open_matchup(path)
+        look.announce(self.page, error or "The decks are built")
+
+    def closeEvent(self, event):
+        if not self.building or self.leaving:
+            super().closeEvent(event)
+            return
+        event.ignore()
+        question = QMessageBox(QMessageBox.Icon.Warning, "Close the app?",
+                               "Claude is still building decks. If you close the app now, the decks are lost, and the "
+                               "request to Claude may still be billed to your API key.",
+                               QMessageBox.StandardButton.Close | QMessageBox.StandardButton.Cancel, self)
+        question.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        question.button(QMessageBox.StandardButton.Cancel).setText("Keep building")
+        question.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        question.button(QMessageBox.StandardButton.Close).clicked.connect(self.leave)
+        question.open()
+
+    def leave(self):
+        """Close the window during a build. Its thread is a daemon thread, so it ends with the app."""
+        self.leaving = True
+        self.close()

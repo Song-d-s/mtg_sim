@@ -5,8 +5,9 @@ from pathlib import Path
 from string import Template
 
 from PySide6.QtCore import QPointF, Qt
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QPainter, QPalette, QPen
-from PySide6.QtWidgets import QLabel
+from PySide6.QtGui import (QAccessible, QAccessibleAnnouncementEvent, QColor, QFont, QFontDatabase, QPainter, QPalette,
+                           QPen)
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QWidget
 
 FONTS = Path(__file__).parent / "fonts"
 
@@ -30,12 +31,18 @@ COLORS = {
     "error_fill": "rgba(135, 59, 44, 28%)",
     "error_line": "rgba(210, 106, 75, 60%)",
     "error_icon": "#ec9a80",
+    "notice_fill": "rgba(201, 163, 95, 12%)",
+    "done": "#cfe6d2",  # a finished step's check mark
+    "track": "#2a201a",  # the empty part of a progress bar
     "mana_text": "#151515",
     "mana_line": "rgba(21, 21, 21, 42%)",
 }
 MANA = {"W": "#f2e7b7", "U": "#9dc7da", "B": "#c2b5a4", "R": "#d08a6a", "G": "#9fc28b", "C": "#cbc4b6"}
+MANA_NAMES = {"W": "white", "U": "blue", "B": "black", "R": "red", "G": "green", "C": "colorless", "S": "snow",
+              "P": "2 life"}
 
-# A widget picks a variant with setProperty("look", ...): "panel", "main" (the gold button) or "secondary" (text).
+# A widget picks a variant with setProperty("look", ...): "panel", "main" (the gold button), "back" (a button without a
+# box), "secondary" or "small" (text), "done", "active" or "current" (a build step), "underlined", or a heading's place.
 # Text colors that aren't here come from the palette in apply().
 STYLESHEET = Template("""
 QWidget { font-family: "Segoe UI"; font-size: 14px; }
@@ -44,12 +51,43 @@ QMainWindow, QDialog {
                                 stop: 0 $glow, stop: 1 $background);
 }
 QFrame[look="panel"] { background: $panel; border: 1px solid $strong_line; border-radius: 14px; }
+QFrame[look="panel"]:focus { border: 2px solid $focus; }
+QFrame[look="underlined"] { border: 0; border-bottom: 1px solid $thin_line; }
 QLabel[look="secondary"] { color: $secondary; }
+QLabel[look="small"] { min-height: 16px; color: $secondary; font-size: 12px; }
+QLabel[look="done"] { color: $done; }
+QLabel[look="active"] { color: $gold; }
+QLabel[look="current"] { font-weight: 600; }
 Heading { font-family: Cinzel; font-size: 20px; font-weight: 700; letter-spacing: 0.03em; }
+Heading[look="page"] { font-size: 26px; }
+Heading[look="matchup"] { font-size: 22px; }
+Heading[look="message"] { font-size: 16px; font-weight: 600; }
+Heading[look="group"] { color: $gold; font-size: 14px; font-weight: 600; }
+Heading[look="side"] { color: $gold; font-size: 13px; font-weight: 600; }
 ErrorLabel {
     background: $error_fill; border: 1px solid $error_line; border-radius: 8px; padding: 12px 14px 12px 42px;
 }
+NoticeLabel { background: $notice_fill; border-color: $strong_line; }
 
+QListWidget { padding: 10px 8px; }
+QListWidget:focus { padding: 9px 7px; }
+QListWidget, QTableWidget { outline: 0; }  /* the selected row has its own mark */
+QTableWidget { selection-background-color: $selected; }  /* a cell's own background would go on top of it */
+QListWidget::item { border: 1px solid transparent; border-radius: 6px; }
+QTableWidget::item { padding: 0 12px; border: 0; border-bottom: 1px solid $thin_line; }
+QListWidget::item:selected { border-color: $gold; background: $selected; color: $bright_gold; }
+QTableWidget::item:selected { background: none; color: $bright_gold; }
+QHeaderView { background: transparent; }
+QHeaderView::section {
+    padding: 6px 12px; border: 0; border-bottom: 1px solid $thin_line; background: transparent;
+    color: $secondary; font-size: 12px; font-weight: 600;
+}
+QScrollArea[look="panel"] > #qt_scrollarea_viewport > QWidget { background: transparent; }
+QProgressBar { min-height: 8px; max-height: 8px; border: 0; border-radius: 4px; background: $track; }
+QProgressBar::chunk { width: 120px; border-radius: 4px; background: $gold; }
+
+QPlainTextEdit { padding: 6px 10px; border: 1px solid $thin_line; border-radius: 6px; background: $field; }
+QPlainTextEdit:focus { border: 2px solid $focus; padding: 5px 9px; }
 QLineEdit, QComboBox, QPushButton {
     min-height: 24px; padding: 5px 10px; border: 1px solid $thin_line; border-radius: 6px; background: $field;
 }
@@ -64,9 +102,14 @@ QPushButton {
     font-family: Cinzel; font-size: 13px; font-weight: 600; letter-spacing: 0.03em;
 }
 QPushButton[look="main"]:enabled { border-color: $gold; background: $gold; color: $on_gold; }
+QPushButton[look="back"] {
+    padding: 0 10px 4px; border-color: transparent; background: transparent; font-family: "Segoe UI"; font-size: 22px;
+}
+QLineEdit:read-only { color: $secondary; }
 QLineEdit:focus, QComboBox:focus { border: 2px solid $focus; padding: 4px 9px; }
 QPushButton:focus { border: 2px solid $focus; padding: 4px 13px; }
 QPushButton[look="main"]:focus { border-color: $focus; outline: 1px solid $on_gold; }
+QPushButton[look="back"]:focus { border-color: $focus; padding: 0 9px 4px; }
 QDialogButtonBox { background: $bar; border-top: 1px solid $thin_line; dialogbuttonbox-buttons-have-icons: 0; }
 
 QTabWidget::pane { border: 0; }
@@ -126,27 +169,77 @@ class Heading(QLabel):
                                html.escape(text, quote=False)))
 
 
+def plain_label(text, look=None):
+    """A label that wraps and shows its text as plain characters, never as markup."""
+    label = QLabel(text, wordWrap=True, textFormat=Qt.TextFormat.PlainText)
+    label.setProperty("look", look)
+    return label
+
+
+def announce(widget, text):
+    """Have a screen reader say the text."""
+    QAccessible.updateAccessibility(QAccessibleAnnouncementEvent(widget, text))
+
+
 class ErrorLabel(QLabel):
     """An error message in a red box with an icon."""
+    ICON = "error_icon"
 
-    def __init__(self):
-        super().__init__(textFormat=Qt.TextFormat.PlainText)
+    def __init__(self, text="", **options):
+        super().__init__(text, textFormat=Qt.TextFormat.PlainText, **options)
+
+    def show_error(self, text):
+        self.setText(text)
+        self.setVisible(bool(text))
+        if text:
+            announce(self, text)
 
     def paintEvent(self, event):
         super().paintEvent(event)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(QPen(QColor(COLORS["error_icon"]), 1.5, c=Qt.PenCapStyle.RoundCap))
+        painter.setPen(QPen(QColor(COLORS[self.ICON]), 1.5, c=Qt.PenCapStyle.RoundCap, j=Qt.PenJoinStyle.RoundJoin))
         painter.translate(15, 15)
+        self.draw_icon(painter)
+
+    def draw_icon(self, painter):
         painter.drawEllipse(QPointF(8, 8), 6.3, 6.3)
         painter.drawLine(QPointF(8, 4.8), QPointF(8, 8.8))
         painter.drawPoint(QPointF(8, 11.2))
 
 
+class NoticeLabel(ErrorLabel):
+    """Something to take care of first, in a gold box with a warning triangle."""
+    ICON = "bright_gold"
+
+    def draw_icon(self, painter):
+        painter.drawPolygon([QPointF(8, 2.2), QPointF(14.5, 13.5), QPointF(1.5, 13.5)])
+        painter.drawLine(QPointF(8, 6.5), QPointF(8, 9.7))
+        painter.drawPoint(QPointF(8, 11.8))
+
+
 def mana_symbol(symbol):
-    """A mana symbol as a lettered circle: W, U, B, R or G in its color, and a number or C as colorless."""
+    """A mana symbol as a lettered circle: W, U, B, R or G in its color, and anything else as colorless.
+    A long one, like the hybrid W/U, is wider."""
     label = QLabel(symbol, alignment=Qt.AlignmentFlag.AlignCenter, textFormat=Qt.TextFormat.PlainText)
     label.setProperty("look", "mana")
     label.setStyleSheet(f"background: {MANA.get(symbol, MANA['C'])}")
-    label.setFixedSize(20, 20)
+    label.setAccessibleName(" or ".join(MANA_NAMES.get(part, part) for part in symbol.split("/")))
+    label.ensurePolished()  # so the width below is the stylesheet's font's
+    label.setFixedSize(max(20, label.fontMetrics().horizontalAdvance(symbol) + 6), 20)
     return label
+
+
+class ManaCost(QWidget):
+    """The symbols of a mana cost like "{3}{W}{W}", or "{1}{R} // {1}{U}" for a split card."""
+
+    def __init__(self, cost):
+        super().__init__()
+        layout = QHBoxLayout(self, spacing=2)
+        layout.setContentsMargins(0, 0, 0, 0)
+        for symbol in re.findall(r"(?<=\{)[^{}]+|//", cost):
+            label = plain_label("//") if symbol == "//" else mana_symbol(symbol)
+            if symbol == "//":
+                label.setAccessibleName("or")
+            layout.addWidget(label)
+        self.setAccessibleName(", ".join(label.accessibleName() for label in self.findChildren(QLabel)))
