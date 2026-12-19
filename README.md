@@ -49,6 +49,20 @@ python sealed_sim.py goldfish --forge <path to Forge jar> --games 200
 
 It writes `decks/goldfish.dck` (40 Plains that do nothing) and plays each of your decks in `plan.json` against it in Forge. `goldfish.txt` and `goldfish.csv` show, on the play and on the draw, the median Forge round in which your deck won, the middle half of its winning rounds (the quartiles) and how many wins came in each round. The round is Forge's game turn (`Game Outcome: Turn N`): usually your deck's Nth turn, but on the draw your deck can win in round N after only N-1 turns of its own, if the goldfish loses during its own turn (e.g. by running out of cards). Games your deck didn't win (a loss, e.g. running out of cards, or a draw) are counted on the same line; games with no result or no logged first player are counted on neither side. A deck that wins consistently is usually on the draw after game 1, because Forge has the previous game's loser play first. `--batch 1` starts a new match for each game, which reduces that skew but doesn't force an even split, and each game then waits about 15 s for Forge to start. `sim` and its results are unchanged.
 
+## Desktop app
+
+A window for the same tool. So far it only shows and changes your settings; build decks and run games with the commands above. Those need no Python packages: only the desktop app uses uv and PySide6.
+
+1. Install [uv](https://docs.astral.sh/uv/getting-started/installation/).
+2. In this folder, run `uv sync`. It downloads PySide6 (and Python 3.15 if you don't have it) and puts PySide6 in `.venv`.
+3. Start the app:
+
+```
+uv run python -m desktop
+```
+
+**File > Settings** has the Forge jar, the matchup folder (the parent folder that will hold one folder per matchup; pick one outside this repo) and the Claude model. They're kept for your user account, outside the repo (on Windows, in the registry under `HKEY_CURRENT_USER\Software\mtg_sim`). The API key comes from `ANTHROPIC_API_KEY`, so set that before you start the app. The app shows only whether it's set and never saves it.
+
 ## Output (in the `run` folder)
 
 | File | What it is |

@@ -1,0 +1,8 @@
+[project]
+name = "mtg-sim"
+version = "0.1.0"
+description = "Desktop app for sealed_sim: build sealed decks with Claude and test them in Forge"
+requires-python = ">=3.15"
+dependencies = [
+    "pyside6>=6.12.1",
+]
