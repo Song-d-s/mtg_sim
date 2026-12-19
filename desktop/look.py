@@ -145,7 +145,7 @@ class ErrorLabel(QLabel):
 
 def mana_symbol(symbol):
     """A mana symbol as a lettered circle: W, U, B, R or G in its color, and a number or C as colorless."""
-    label = QLabel(symbol, alignment=Qt.AlignmentFlag.AlignCenter)
+    label = QLabel(symbol, alignment=Qt.AlignmentFlag.AlignCenter, textFormat=Qt.TextFormat.PlainText)
     label.setProperty("look", "mana")
     label.setStyleSheet(f"background: {MANA.get(symbol, MANA['C'])}")
     label.setFixedSize(20, 20)

@@ -2,6 +2,7 @@
 import os
 import re
 import runpy
+import shutil
 import sys
 import tempfile
 import unittest
@@ -29,6 +30,7 @@ BACKGROUND, PANEL, FIELD, BUTTON = "#0d0b0a", "#18120f", "#120e0b", "#211914"
 TEXT, SECONDARY, GOLD, BRIGHT_GOLD, ON_GOLD = "#f4e6c8", "#bfa77a", "#c9a35f", "#dfbd79", "#0d0b0a"
 FOCUS, ERROR_ICON = "#f0c56e", "#ec9a80"
 MANA = {"W": "#f2e7b7", "U": "#9dc7da", "B": "#c2b5a4", "R": "#d08a6a", "G": "#9fc28b", "3": "#cbc4b6", "C": "#cbc4b6"}
+OK, CANCEL = QDialogButtonBox.StandardButton.Ok, QDialogButtonBox.StandardButton.Cancel
 
 
 class FailingSettings(QSettings):
@@ -62,6 +64,11 @@ def contrast(one, other):
         return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
     dark, light = sorted((luminance(one), luminance(other)))
     return (light + 0.05) / (dark + 0.05)
+
+
+def whole_scale():
+    """At a display scale like 1.25, Qt blends thin lines with the colors beside them, so those aren't exact."""
+    return app.devicePixelRatio().is_integer()
 
 
 def setUpModule():
@@ -106,7 +113,9 @@ class LookTest(unittest.TestCase):
     def color_at(self, widget, x, y):
         """The color on screen. Negative positions count from the widget's right and bottom edges."""
         point = widget.mapTo(widget.window(), QPoint(x % widget.width(), y % widget.height()))
-        return widget.window().grab().toImage().pixelColor(point).getRgb()[:3]
+        image = widget.window().grab().toImage()
+        scale = image.devicePixelRatio()  # Windows' display scale: the image has that many pixels for each of Qt's
+        return image.pixelColor(int((point.x() + 0.5) * scale), int((point.y() + 0.5) * scale)).getRgb()[:3]
 
     def colors_in(self, widget):
         image = widget.grab().toImage()
@@ -118,7 +127,10 @@ class LookTest(unittest.TestCase):
 
     def assert_line(self, actual, color, alpha, behind):
         """A see-through border. Qt fills only half of the space under it, so the color is a little off."""
-        self.assert_color(actual, blend(color, alpha, rgb(behind)), within=8)
+        if whole_scale():
+            self.assert_color(actual, blend(color, alpha, rgb(behind)), within=8)
+        else:
+            self.assertGreater(actual[0], rgb(behind)[0] + 5)  # still brighter than the space it encloses
 
     def button(self, dialog, which):
         return dialog.findChild(QDialogButtonBox).button(which)
@@ -134,31 +146,43 @@ class LookTest(unittest.TestCase):
     # Fonts
 
     def test_the_app_uses_the_stylesheet_and_the_bundled_fonts(self):
+        families = {}
+
+        def add_font(path):
+            font_id = QFontDatabase.addApplicationFont(path)
+            families[Path(path).name] = QFontDatabase.applicationFontFamilies(font_id)  # none if it didn't load
+            return font_id
+        # Asks for each file's own families: the same fonts could also be installed on this computer.
+        with mock.patch.object(look, "QFontDatabase", mock.Mock(**{"addApplicationFont.side_effect": add_font})):
+            look.apply(app)
+        self.assertEqual(sorted(families), ["Cinzel.ttf", "CormorantGaramond.ttf"])
+        self.assertIn("Cinzel", families["Cinzel.ttf"])
+        self.assertIn("Cormorant Garamond", families["CormorantGaramond.ttf"])
         dialog = self.open_dialog()
         self.assertTrue(app.styleSheet())
-        self.assertLessEqual({"Cinzel", "Cormorant Garamond"}, set(QFontDatabase.families()))
         for widget in (*dialog.findChildren(QPushButton), *dialog.findChildren(look.Heading)):
             self.assertEqual(QFontInfo(widget.font()).family(), "Cinzel")
         for widget in (dialog.forge_jar, dialog.model, dialog.api_key):
             self.assertEqual(widget.font().family(), "Segoe UI")  # asked for: it may not be installed
         self.assertEqual([heading.text() for heading in dialog.findChildren(look.Heading)], ["Settings"])
 
-    def test_a_font_that_cannot_load_leaves_a_system_font(self):
+    def test_a_font_that_cannot_load_still_shows_the_text(self):
         self.addCleanup(look.apply, app)
-        broken = self.dir / "broken"
+        broken, no_cormorant = self.dir / "broken", self.dir / "no Cormorant"
         broken.mkdir()
         for name in ("Cinzel.ttf", "CormorantGaramond.ttf"):
             (broken / name).write_bytes(b"not a font")
-        for fonts in (broken, self.dir / "missing"):
+        no_cormorant.mkdir()
+        shutil.copy(look.FONTS / "Cinzel.ttf", no_cormorant)
+        for fonts in (broken, self.dir / "missing", no_cormorant):
             with self.subTest(fonts.name), mock.patch.object(look, "FONTS", fonts):
                 QFontDatabase.removeAllApplicationFonts()
                 look.apply(app)
-                self.assertNotIn("Cinzel", QFontDatabase.families())
-                dialog = self.open_dialog()
+                dialog, digits = self.open_dialog(), look.Heading("16")
                 self.assertTrue(dialog.parent().isVisible() and dialog.isVisible())
-                heading = dialog.findChild(look.Heading)
-                self.assertNotEqual(QFontInfo(heading.font()).family(), "Cinzel")
-                self.assertIn(rgb(TEXT), self.colors_in(heading))
+                self.show_widgets(digits)
+                for text in (dialog.findChild(look.Heading), self.button(dialog, CANCEL), digits):
+                    self.assertGreaterEqual(contrast(max(self.colors_in(text)), rgb(BACKGROUND)), 4.5)
 
     def test_heading_digits_are_full_height_cormorant(self):
         heading = look.Heading("Week 16: 4 decks")
@@ -213,8 +237,7 @@ class LookTest(unittest.TestCase):
     def test_the_windows_have_the_designs_colors(self):
         window, dialog = self.open_window(), self.open_dialog()
         panel = window.forge_jar.parentWidget()
-        ok, cancel = (self.button(dialog, which) for which in
-                      (QDialogButtonBox.StandardButton.Ok, QDialogButtonBox.StandardButton.Cancel))
+        ok, cancel = self.button(dialog, OK), self.button(dialog, CANCEL)
         for top in (window, dialog):
             self.assert_color(self.color_at(top, -2, top.height() // 2), BACKGROUND)
             glow = self.color_at(top, 10, top.height() // 4)
@@ -276,6 +299,7 @@ class LookTest(unittest.TestCase):
                 label = look.mana_symbol(symbol)
                 self.show_widgets(label)
                 self.assertEqual((label.text(), label.width(), label.height()), (symbol, 20, 20))
+                self.assertEqual(label.textFormat(), Qt.TextFormat.PlainText)  # card data, never markup
                 self.assert_color(self.color_at(label, 10, 2), color)
                 self.assert_color(self.color_at(label, 0, 0), BACKGROUND)
                 self.assertLess(max(min(self.colors_in(label))), 40)
@@ -303,11 +327,13 @@ class LookTest(unittest.TestCase):
                 x = bar.tabRect(0).center().x() if control is bar else control.width() // 2
                 other.setFocus()
                 app.processEvents()
-                size = control.size()
-                self.assertNotEqual(self.color_at(control, x, 0), rgb(FOCUS))
+                size, before = control.size(), [self.color_at(control, x, y) for y in (0, 1)]
                 control.setFocus()
                 app.processEvents()
-                self.assertEqual([self.color_at(control, x, y) for y in (0, 1)], [rgb(FOCUS)] * 2)
+                ring = [self.color_at(control, x, y) for y in (0, 1)]
+                self.assertTrue(all(new != old for new, old in zip(ring, before)), (ring, before))
+                if whole_scale():
+                    self.assertEqual(ring, [rgb(FOCUS)] * 2)
                 self.assertEqual(control.size(), size)
         main.setFocus()
         app.processEvents()
@@ -344,7 +370,7 @@ class LookTest(unittest.TestCase):
         dialog = self.open_dialog()
         error = dialog.save_error
         self.assertFalse(error.isVisible())
-        self.button(dialog, QDialogButtonBox.StandardButton.Ok).click()
+        self.button(dialog, OK).click()
         app.processEvents()
         self.assertTrue(error.isVisible())
         self.assertEqual(error.textFormat(), Qt.TextFormat.PlainText)  # later messages quote names
