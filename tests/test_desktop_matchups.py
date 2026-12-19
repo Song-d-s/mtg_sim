@@ -974,8 +974,8 @@ class EngineTest(ScreensTest):
         self.not_built()
         (self.path / "decks").mkdir()
         (self.path / "decks" / "me1_WU-Flyers.dck").write_text("old", encoding="utf-8")
-        self.assertIn("Week 6 already has deck files, so nothing was built. Make a new matchup for new decks.",
-                      self.build_again())
+        self.assertIn("Week 6 has deck files without a plan.json. To build there, remove its decks folder, or make a "
+                      "new matchup.", self.build_again())
         self.assertEqual((self.requests, self.deck_files()), ([], {"me1_WU-Flyers.dck": "old"}))
 
     def test_decks_another_build_made_since_the_page_opened_stay_and_are_shown(self):

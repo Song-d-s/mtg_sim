@@ -201,50 +201,78 @@ def check_pool(pool, path):
 # Writing files. Another program may work in the same folder, and any name in it may be a link.
 
 def create_file(file, data):
-    """Write a new file and return its stat, or leave nothing. FileExistsError if its name is taken."""
+    """Write a new file. FileExistsError if its name is taken. If it can't be written to its end, a part stays."""
     if os.path.lexists(file):  # on Windows, "x" would follow a link whose target isn't there
         raise FileExistsError(17, "File exists", str(file))
-    new = open(file, "xb")
+    with open(file, "xb") as new:
+        new.write(data)
+
+
+@contextlib.contextmanager
+def written(file, data):
+    """A whole new file beside this one, with a random name, to give it this one's name in one step."""
+    new = file.with_name(f"{file.name}.{uuid.uuid4().hex}")
     try:
-        with new:
-            new.write(data)
-        return file.stat()
-    except BaseException:
-        file.unlink(missing_ok=True)
+        create_file(new, data)
+        yield new
+    except OSError as error:
+        error.filename = str(file)  # the name the user knows
         raise
+    finally:
+        with contextlib.suppress(OSError):  # it has the other name now
+            new.unlink()
 
 
 def replace_file(file, data):
     """Give a name a new file. What was there, or what that links to, isn't written to."""
-    new = file.with_name(f"{file.name}.{uuid.uuid4().hex}")
-    create_file(new, data)
-    try:
+    with written(file, data) as new:
         os.replace(new, file)
-    except OSError as error:
-        new.unlink(missing_ok=True)
-        error.filename = str(file)  # the name the user knows
-        raise
+
+
+def add_file(file, data):
+    """Write a new file that is never there in part. FileExistsError if its name is taken."""
+    with written(file, data) as new:
+        try:
+            os.link(new, file)
+        except OSError:  # the drive has no hard links, or the name is taken: then this fails too
+            create_file(file, data)
 
 
 # Building the decks
+
+class HasDecks(SimError):
+    """The matchup has decks, or may have."""
+
 
 def check_free(path):
     """SimError if the matchup has decks, or may have, or has no place for the build's files.
     Only a decks folder that is empty or not there has no decks."""
     decks = path / "decks"
-    taken = SimError(f"{path.name} already has deck files, so nothing was built. Make a new matchup for new decks.")
     try:
         with contextlib.suppress(FileNotFoundError):
             (path / "plan.json").lstat()
-            raise taken
+            raise HasDecks(f"{path.name} already has deck files, so nothing was built. Make a new matchup for new "
+                           "decks.")
         if is_link(decks):
-            raise SimError(f"The decks folder in {path.name} is a link, so nothing was built. Remove the link.")
+            raise HasDecks(f"The decks folder in {path.name} is a link, so nothing was built. Remove the link.")
         with contextlib.suppress(FileNotFoundError):
             if any(decks.iterdir()):
-                raise taken
+                raise HasDecks(f"{path.name} has deck files without a plan.json. {finished_decks(path)}To build there, "
+                               "remove its decks folder, or make a new matchup.")
     except OSError as error:
         raise SimError(explain(error))
     check_names(path)
+
+
+def finished_decks(path):
+    """A sentence about the newest folder with decks that a build finished but couldn't put in the matchup, or ""."""
+    found = []
+    for folder in path.glob("build-*"):
+        with contextlib.suppress(SimError, OSError):  # it isn't finished, or can't be read
+            read_plan(folder)
+            found.append(((folder / "plan.json").stat().st_mtime, folder.name))
+    return (f"Finished decks are in the folder {max(found)[1]} in it: move that folder into the matchup folder to use "
+            "them. ") if found else ""
 
 
 def check_names(path):
@@ -262,37 +290,63 @@ def is_link(folder):
 def build(engine, path, setup, model, progress):
     """Have the engine's build_decks build into a temporary folder in the matchup, then put the result in place.
 
-    The request to Claude takes minutes. Whatever turns up in the matchup until it ends stays as it is: then the
-    temporary folder is kept, and the SimError names it."""
+    The request to Claude takes minutes. Whatever turns up in the matchup until it ends stays as it is. If anything
+    can't be put in place, the temporary folder stays, and the SimError names it."""
     check_free(path)
     for key in ("my_pool", "opponent_pool"):
         check_pool(setup[key], path)
     path.mkdir(parents=True, exist_ok=True)  # it may have been removed since its page opened
-    work = Path(tempfile.mkdtemp(prefix="build-", dir=path))
+    work, error = Path(tempfile.mkdtemp(prefix="build-", dir=path)), None
     try:
         cache = read_own(path / "card_cache.json")
         if all(isinstance(cache.get(part), dict) for part in ("by_id", "by_name")):  # or the cards are fetched again
             (work / "card_cache.json").write_text(json.dumps(cache, indent=1), encoding="utf-8")
         engine(setup["my_pool"], setup["opponent_pool"], work, model, setup["notes"], progress)
-    except BaseException as error:
-        try:
-            # A whole plan.json has all its decks. decks.md isn't JSON, so it's left out: it may be half written.
-            whole = [name for name in (*FILES, "plan.json") if is_json(work / name)]
-            if whole:
-                check_free(path)
-                put_in_place(work, path, whole)
-        except (SimError, OSError):
-            raise SimError(f"{explain(error)}\nWhat this build got so far is in the folder {work.name} in {path.name}.")
-        shutil.rmtree(work, ignore_errors=True)
-        raise
-    kept = f"The new decks are complete in the folder {work.name} in {path.name}."
-    try:
-        put_in_place(work, path, (*FILES, "plan.json"))
-    except FileExistsError:
-        raise SimError(f"{path.name} got other deck files during the build, and those stay.\n{kept}")
-    except (SimError, OSError) as error:
-        raise SimError(f"The new decks couldn't be put in {path.name}. {explain(error)}\n{kept}")
+    except BaseException as failed:
+        error = failed
+    problem = put_in_place(work, path, finished=not error)
+    if problem:
+        raise SimError(f"{explain(error)}\n{problem}" if error else problem)
     shutil.rmtree(work, ignore_errors=True)
+    if error:
+        raise error
+
+
+def put_in_place(work, path, finished):
+    """Put a build's files in the matchup, or of one that failed those that are whole. Nothing there is ever removed.
+    Returns "", or what went wrong and which folder has the build."""
+    folder = f"in the folder {work.name} in {path.name}."
+    kept, decks = f"What this build got so far is {folder}", False
+    try:
+        # Half of decks.md looks like a whole one. A whole plan.json has all its decks.
+        names = [name for name in FILES if finished or name != "decks.md" and is_json(work / name)]
+        decks = finished or is_json(work / "plan.json")
+        if decks:
+            kept = f"The new decks are complete {folder}"
+        if decks or names:
+            check_free(path)
+        if decks:
+            put_decks(work, path)
+    except (HasDecks, FileExistsError):
+        return f"{path.name} got other deck files during the build, and those stay.\n{kept}"
+    except (SimError, OSError) as error:
+        if not decks:
+            return kept
+        problem = f"The new decks couldn't be put in {path.name}. {explain(error)}"
+        try:
+            check_free(path)
+        except HasDecks as left:  # the part of them that was put there
+            return f"{problem}\n{left}" if work.name in str(left) else f"{problem}\n{kept}\n{left}"
+        except SimError:
+            pass  # that's the problem itself
+        return f"{problem}\n{kept}"
+    try:
+        for name in names:
+            replace_file(path / name, (work / name).read_bytes())
+    except OSError as error:
+        return (f"The new decks are in {path.name}, but not everything else could be saved. {explain(error)}\n"
+                f"The whole build is {folder}") if decks else kept
+    return ""
 
 
 def is_json(file):
@@ -304,42 +358,17 @@ def is_json(file):
     return True
 
 
-def put_in_place(work, path, names):
-    """Put these files of a build in the matchup, first of all the decks if plan.json is one of them.
-    If that fails, the decks are taken back. FileExistsError if the matchup has decks."""
-    check_names(path)
-    decks, new_folder, made = path / "decks", False, []
+def put_decks(work, path):
+    """Put a build's decks in the matchup, and then its plan.json. FileExistsError if the matchup has decks."""
+    decks = path / "decks"
     try:
-        if "plan.json" in names:
-            try:
-                decks.mkdir()
-                new_folder = True
-            except FileExistsError:
-                if is_link(decks) or any(decks.iterdir()):
-                    raise
-            for name in (*(f"decks/{deck.name}" for deck in (work / "decks").iterdir()), "plan.json"):
-                made.append((path / name, create_file(path / name, (work / name).read_bytes())))
-        for name in FILES:
-            if name in names:
-                replace_file(path / name, (work / name).read_bytes())
-    except BaseException:
-        take_back(made)
-        if new_folder:
-            with contextlib.suppress(OSError):  # it isn't empty
-                decks.rmdir()
-        raise
-
-
-def take_back(made):
-    """Remove the files this build made, except what another program has written to since. A plan.json that stays keeps
-    its decks."""
-    for file, then in reversed(made):
-        with contextlib.suppress(OSError):
-            now = file.stat()
-            if (now.st_ino, now.st_mtime_ns, now.st_size) == (then.st_ino, then.st_mtime_ns, then.st_size):
-                file.unlink()
-        if file.name == "plan.json" and os.path.lexists(file):
-            return
+        decks.mkdir()
+    except FileExistsError:
+        if is_link(decks) or any(decks.iterdir()):
+            raise
+    for deck in (work / "decks").iterdir():
+        create_file(decks / deck.name, deck.read_bytes())
+    add_file(path / "plan.json", (work / "plan.json").read_bytes())
 
 
 # The decks
