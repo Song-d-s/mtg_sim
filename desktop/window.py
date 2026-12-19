@@ -1,7 +1,8 @@
 """The desktop app's main window and its settings dialog."""
 import os
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSettings, Qt
+from PySide6.QtGui import QAccessible, QAccessibleAnnouncementEvent
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
                                QLineEdit, QMainWindow, QPushButton, QWidget)
 
@@ -11,20 +12,20 @@ import sealed_sim
 class SettingsDialog(QDialog):
     """Edits the saved settings: OK saves them, Cancel discards the changes."""
 
-    def __init__(self, settings, parent):
+    def __init__(self, new_settings, parent):
         super().__init__(parent)
-        self.settings = settings
+        self.new_settings = new_settings
+        settings = new_settings()
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setWindowTitle("Settings")
-        self.setMinimumWidth(560)
+        self.resize(560, 0)  # not a minimum width: that would keep the dialog from growing for save_error
         form = QFormLayout(self)
 
-        self.forge_jar, self.forge_jar_browse, self.forge_jar_note = self.add_path(
-            form, "&Forge jar:", "forge_jar", os.path.isfile, "This file doesn't exist. You can still save it.",
+        self.forge_jar, self.forge_jar_browse = self.add_path(
+            form, "&Forge jar:", settings.value("forge_jar", "", str),
             lambda path: QFileDialog.getOpenFileName(self, "Forge jar", path, "Forge (*.jar *.exe);;All files (*)")[0])
-        self.matchup_folder, self.matchup_folder_browse, self.matchup_folder_note = self.add_path(
-            form, "Matchup f&older:", "matchup_folder", os.path.isdir,
-            "This folder doesn't exist. You can still save it.",
+        self.matchup_folder, self.matchup_folder_browse = self.add_path(
+            form, "Matchup f&older:", settings.value("matchup_folder", "", str),
             lambda path: QFileDialog.getExistingDirectory(self, "Matchup folder", path))
 
         self.model = QComboBox(editable=True)
@@ -38,45 +39,55 @@ class SettingsDialog(QDialog):
                               "ANTHROPIC_API_KEY is not set. Set it, then restart the app.")
         form.addRow("API key:", self.api_key)
 
+        self.save_error = QLabel()
+        form.addRow(self.save_error)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         form.addRow(buttons)
 
-    def add_path(self, form, title, key, exists, missing, browse):
-        """Add a path field with a Browse button and, below it, a note for a path that doesn't exist."""
-        edit, button, note = QLineEdit(), QPushButton("Browse..."), QLabel()
+    def add_path(self, form, title, path, browse):
+        """Add a path field with a Browse button."""
+        edit, button = QLineEdit(path), QPushButton("Browse...")
         label = QLabel(title)
         label.setBuddy(edit)
         button.setAccessibleName(f"Browse for {title.replace('&', '').rstrip(':')}")
-
-        def check(path):
-            note.setText(missing if path and not exists(path) else "")
-            edit.setAccessibleDescription(note.text())
-        edit.textChanged.connect(check)
-        edit.setText(self.settings.value(key, "", str))
         button.clicked.connect(lambda: edit.setText(browse(edit.text()) or edit.text()))  # "" when cancelled
 
         row = QHBoxLayout()
         row.addWidget(edit)
         row.addWidget(button)
         form.addRow(label, row)
-        form.addRow("", note)
-        return edit, button, note
+        return edit, button
 
     def accept(self):
-        self.settings.setValue("forge_jar", self.forge_jar.text())
-        self.settings.setValue("matchup_folder", self.matchup_folder.text())
-        self.settings.setValue("model", self.model.currentText().strip() or sealed_sim.DEFAULT_MODEL)
-        super().accept()
+        settings = self.new_settings()  # a new one for each try: a QSettings never forgets its first error
+        values = {"forge_jar": self.forge_jar.text(), "matchup_folder": self.matchup_folder.text(),
+                  "model": self.model.currentText().strip() or sealed_sim.DEFAULT_MODEL}
+        before = {key: settings.value(key) for key in values}  # None if it wasn't saved yet
+        for key, value in values.items():
+            settings.setValue(key, value)
+        settings.sync()
+        if settings.status() == QSettings.Status.NoError:
+            super().accept()
+            return
+        # Qt keeps the values it couldn't write and would save them later, so put the old ones back.
+        for key, value in before.items():
+            if value is None:
+                settings.remove(key)
+            else:
+                settings.setValue(key, value)
+        self.save_error.setText("Your settings couldn't be saved.\n"
+                                "Press OK to try again, or Cancel to discard your changes.")
+        QAccessible.updateAccessibility(QAccessibleAnnouncementEvent(self.save_error, self.save_error.text()))
 
 
 class MainWindow(QMainWindow):
-    """Shows the saved settings; File > Settings changes them."""
+    """Shows the saved settings; File > Settings changes them. new_settings opens the settings store."""
 
-    def __init__(self, settings):
+    def __init__(self, new_settings):
         super().__init__()
-        self.settings = settings
+        self.new_settings = new_settings
         self.setWindowTitle("Sealed deck sim")
         self.setMinimumWidth(560)
         self.settings_action = self.menuBar().addMenu("&File").addAction("&Settings...", self.open_settings)
@@ -91,11 +102,12 @@ class MainWindow(QMainWindow):
         self.show_settings()
 
     def show_settings(self):
-        self.forge_jar.setText(self.settings.value("forge_jar", "", str) or "Not set")
-        self.matchup_folder.setText(self.settings.value("matchup_folder", "", str) or "Not set")
-        self.model.setText(self.settings.value("model", sealed_sim.DEFAULT_MODEL, str))
+        settings = self.new_settings()
+        self.forge_jar.setText(settings.value("forge_jar", "", str) or "Not set")
+        self.matchup_folder.setText(settings.value("matchup_folder", "", str) or "Not set")
+        self.model.setText(settings.value("model", sealed_sim.DEFAULT_MODEL, str))
 
     def open_settings(self):
-        dialog = SettingsDialog(self.settings, self)
+        dialog = SettingsDialog(self.new_settings, self)
         dialog.accepted.connect(self.show_settings)
         dialog.open()

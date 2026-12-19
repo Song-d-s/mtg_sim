@@ -8,6 +8,6 @@ from desktop.window import MainWindow
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
-    window = MainWindow(QSettings("mtg_sim", "mtg_sim"))
+    window = MainWindow(lambda: QSettings("mtg_sim", "mtg_sim"))
     window.show()
     sys.exit(app.exec())
