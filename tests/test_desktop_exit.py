@@ -16,10 +16,10 @@ import sys, time
 from pathlib import Path
 from PySide6.QtCore import QSettings, QTimer
 from PySide6.QtWidgets import QApplication, QMessageBox
-from desktop import look, matchups
+from desktop import look
 from desktop.window import MainWindow
 
-def build(mine, opp, out_dir, model, notes, progress):
+def build(mine, opp, out_dir, model, notes, progress, replace):
     while True:
         progress("building", None)
         time.sleep(float(sys.argv[2]))
@@ -31,12 +31,12 @@ def close():
 root = Path(sys.argv[1])
 (root / "pool.txt").write_text("1 Shock", encoding="utf-8")
 (root / "Week 6").mkdir()
-matchups.save_setup(root / "Week 6", my_pool=str(root / "pool.txt"), opponent_pool=str(root / "pool.txt"), notes="")
 app = QApplication(sys.argv[:1])
 look.apply(app)
 window = MainWindow(lambda: QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat), build)
 window.show()
-window.start_build(root / "Week 6")
+pool = str(root / "pool.txt")
+window.start_build(root / "Week 6", {"my_pool": pool, "opponent_pool": pool, "notes": ""})
 QTimer.singleShot(300, close)
 code = app.exec()
 print("left", bool(window.building), flush=True)

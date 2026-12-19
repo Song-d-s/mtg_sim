@@ -97,6 +97,28 @@ class LoadPoolTest(TempDirTest):
                 self.assertIsInstance(cm.exception, Exception)
                 self.assertEqual(str(cm.exception), f"No cards found in {path}")
 
+    def test_a_file_that_cannot_be_read_as_a_pool_is_a_plain_error(self):
+        path = self.dir / "pool.csv"
+        for content, part in ((None, "Can't open pool.csv: "),
+                              ("2 Æther Vial".encode("cp1252"), "pool.csv isn't plain text (UTF-8)"),
+                              (b"PK\x03\x04\xff\xfe", "pool.csv isn't plain text (UTF-8)"),
+                              (b"Quantity,Name\ntwo,Horta\n", "Check that every quantity is a whole number"),
+                              (b"Quantity,Name\n1.5,Horta\n", "Check that every quantity is a whole number"),
+                              (b"9" * 5000 + b" Horta\n", "Check that every quantity is a whole number"),
+                              (b"Quantity,Name\n1,Bolt\n1,Horta,extra\n", "than the first line: 1,Horta,extra"),
+                              (b"Quantity,Name\n1,Horta,\n", "than the first line: 1,Horta,"),
+                              (b"Quantity,Name\n1," + b"x" * 200_000, "Its CSV is broken: ")):
+            with self.subTest((content or b"missing")[:40]):
+                if content is not None:
+                    path.write_bytes(content)
+                with self.assertRaises(sealed_sim.SimError) as cm:
+                    sealed_sim.load_pool(path)
+                self.assertIn(part, str(cm.exception))
+                self.assertIn("pool.csv", str(cm.exception))
+        with self.assertRaises(sealed_sim.SimError) as cm:
+            sealed_sim.load_pool(self.dir)  # a folder
+        self.assertTrue(str(cm.exception).startswith(f"Can't open {self.dir.name}: "), cm.exception)
+
 
 class SimErrorTest(TempDirTest):
     def test_cli_prints_message_and_exits_1_on_empty_pool(self):
@@ -721,12 +743,66 @@ class BuildCommandTest(TempDirTest):
                          + "  tokens used: 300 in, 3 out\n" + fixing + "  tokens used: 400 in, 4 out\n")
         self.assertEqual(sorted(self.files()), ["card_cache.json", "claude_reply.json", "pools.json"])
 
-    def build_decks(self):
+    def test_a_pool_that_cannot_be_read_is_a_message_and_nothing_is_fetched(self):
+        self.mine.write_text("Quantity,Name\n1,Horta,extra\n", encoding="utf-8")
+        for path in (self.mine, self.dir / "gone.csv"):
+            self.mine = path
+            with self.subTest(path.name), self.assertRaises(SystemExit) as cm:
+                self.build()
+            self.assertIn(path.name, str(cm.exception.code))
+        self.assertEqual(self.calls, [])
+
+    def old_decks(self, name):
+        path = self.run_dir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("old", encoding="utf-8")
+
+    def test_the_command_line_replaces_decks(self):
+        for name in ("plan.json", "decks/me1_Stompy.dck"):
+            self.old_decks(name)
+        self.replies = [self.result()]
+        self.build()
+        self.check_requests()
+        self.assertNotIn("old", self.files().values())
+
+    def test_without_replace_decks_that_are_there_stop_the_build_before_anything_is_fetched(self):
+        for name in ("plan.json", "decks/me1_Old.dck"):  # decks without a plan: their save was cut off halfway
+            with self.subTest(name):
+                self.old_decks(name)
+                steps, error = self.build_decks(replace=False)
+                self.assertEqual(str(error), "run already has deck files, so nothing was built. Make a new matchup for "
+                                             "new decks.")
+                self.assertEqual((steps, self.calls, self.files()), ([], [], {name: "old"}))
+                (self.run_dir / name).unlink()
+        self.replies = [self.result()]
+        self.assertIsNone(self.build_decks(replace=False)[1])
+        self.assertIn("plan.json", self.files())
+
+    def test_without_replace_decks_that_turn_up_during_the_request_stay(self):
+        for name in ("plan.json", "decks/me1_Stompy.dck"):
+            with self.subTest(name):
+                self.replies = [self.result()]
+
+                def http_json(url, *args, **kwargs):
+                    if url == sealed_sim.ANTHROPIC_URL:
+                        self.old_decks(name)
+                    return self.fake_http_json(url, *args, **kwargs)
+                with mock.patch.object(sealed_sim, "http_json", http_json):
+                    error = self.build_decks(replace=False)[1]
+                self.assertEqual(str(error), "run already has deck files, so the new decks weren't saved. Claude's "
+                                             "reply is still in claude_reply.json.")
+                files = self.files()
+                self.assertEqual(json.loads(files["claude_reply.json"]), self.result())
+                self.assertEqual({file: text for file, text in files.items() if "deck" in file or "plan" in file},
+                                 {name: "old"})
+                (self.run_dir / name).unlink()
+
+    def build_decks(self, **options):
         """The same build through the function the desktop app calls. Returns (progress steps, SimError or None)."""
         steps, error = [], None
         try:
             sealed_sim.build_decks(self.mine, self.opp, self.run_dir, "some-model", "They like red.",
-                                   progress=lambda *step: steps.append((*step, len(self.calls))))
+                                   progress=lambda *step: steps.append((*step, len(self.calls))), **options)
         except sealed_sim.SimError as err:
             error = err
         return steps, error

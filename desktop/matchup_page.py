@@ -6,8 +6,9 @@ import traceback
 
 from PySide6.QtCore import QObject, QSize, Qt, Signal
 from PySide6.QtGui import QPalette
-from PySide6.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QProgressBar,
-                               QPushButton, QScrollArea, QSizePolicy, QTabWidget, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+                               QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QTabWidget,
+                               QVBoxLayout, QWidget)
 
 from desktop import look, matchups
 from sealed_sim import SimError
@@ -31,27 +32,47 @@ def key_notice():
     return look.NoticeLabel("ANTHROPIC_API_KEY is not set\nBuilding decks needs it. Set it, then restart the app.")
 
 
-class Build(QObject):
-    """One build on its own thread. It's a daemon thread, so leaving the app never waits for Claude's reply."""
-    step = Signal(str, object)
-    finished = Signal(str)  # what went wrong, or ""
+class Task(QObject):
+    """Work on its own thread. It's a daemon thread, so leaving the app never waits for Claude or a slow drive."""
+    step = Signal(str, object)  # a build's progress
+    finished = Signal()
+    result = None  # what the work returned
+    error = None  # None until it's done, then what went wrong or ""
 
-    def start(self, build, path, model):
-        threading.Thread(target=self.run, args=(build, path, model), daemon=True).start()
+    def start(self, work, *args):
+        threading.Thread(target=self.run, args=(work, args), daemon=True).start()
 
-    def run(self, build, path, model):
+    def run(self, work, args):
         message = ""
         try:
-            setup = matchups.read_setup(path)
-            pools = setup["my_pool"], setup["opponent_pool"]
-            for pool in pools:
-                matchups.count_cards(pool)  # names a pool file that went bad, in plain words
-            build(*pools, path, model, setup["notes"], self.step.emit)
-        except BaseException as error:  # SystemExit too: a thread that just ends would leave the page building
+            self.result = work(*args)
+        except BaseException as error:  # SystemExit too: a thread that just ends would leave the window waiting
             message = matchups.explain(error)
             if not isinstance(error, (SimError, OSError)):
                 traceback.print_tb(error.__traceback__)  # only where: the error's own text can hold the API key
-        self.finished.emit(message)
+        self.error = message
+        self.finished.emit()
+
+
+def run_build(build, path, setup, model, progress):
+    """The build thread's work. The app never replaces decks and never writes through a link out of the matchup."""
+    matchups.check_links(path)
+    build(setup["my_pool"], setup["opponent_pool"], path, model, setup["notes"], progress, replace=False)
+
+
+def add_row(form, title, field, line=None):
+    """Add a field with its label above it. line is the layout the field is in, if it shares its line.
+    Returns the row's layout, for anything below the field."""
+    label = QLabel(title)
+    label.setBuddy(field)
+    row = QVBoxLayout(spacing=4)
+    row.addWidget(label)
+    if line:
+        row.addLayout(line)
+    else:
+        row.addWidget(field)
+    form.addLayout(row)
+    return row
 
 
 def line(*widgets, spacing=8):
@@ -101,7 +122,8 @@ def card_table(title, cards):
 class MatchupPage(QWidget):
     """One matchup, as its folder is when the page opens. Its tabs are in self.tabs, and the Decks tab's panels side by
     side in self.panels. error is what went wrong in its last build."""
-    back, build, change = Signal(), Signal(), Signal()
+    back, change = Signal(), Signal()
+    build = Signal(object)  # the pools and notes the page shows
 
     def __init__(self, path, error="", building=False):
         super().__init__()
@@ -262,12 +284,21 @@ class MatchupPage(QWidget):
         self.build_button = QPushButton("Build again")
         self.build_button.setProperty("look", "main")
         self.build_button.setEnabled(bool(has_key() and setup["my_pool"] and setup["opponent_pool"]))
-        self.build_button.clicked.connect(self.build)
+        self.build_button.clicked.connect(lambda: self.build.emit(setup))
         self.change_button = QPushButton("Change pools or notes")
         self.change_button.clicked.connect(self.change)
+        fields = QWidget(maximumWidth=560)
+        form = QVBoxLayout(fields, spacing=12)
+        form.setContentsMargins(0, 0, 0, 0)
+        for title, pool in (("My pool", setup["my_pool"]), ("Opponent's pool", setup["opponent_pool"])):
+            add_row(form, title, QLineEdit(pool, readOnly=True, placeholderText="Not chosen yet"))
+        notes = QPlainTextEdit(setup["notes"], readOnly=True, tabChangesFocus=True, placeholderText="None")
+        notes.setFixedHeight(76)
+        add_row(form, "Notes for Claude", notes)
         self.show_view(look.Heading("No decks yet"),
                        *([look.ErrorLabel(error, wordWrap=True)] if error else []),
                        *([] if has_key() else [key_notice()]),
+                       fields,
                        line(self.build_button, self.change_button),
                        look.plain_label("Building again makes a new request to Claude, which is billed to your API "
                                         "key.", "secondary"))

@@ -75,12 +75,34 @@ class SimError(Exception):
 
 def load_pool(path):
     """Read a pool file. Accepts a CSV export with Quantity/Name/Set code/
-    Collector number/Scryfall ID columns, or a plain list like '2 Horta'."""
+    Collector number/Scryfall ID columns, or a plain list like '2 Horta'.
+    A file that can't be read as one is a SimError that names it."""
+    name = Path(path).name or path
+    try:
+        entries = parse_pool(path)
+    except OSError as err:
+        raise SimError(f"Can't open {name}: {err.strerror or type(err).__name__}.")
+    except UnicodeDecodeError:
+        raise SimError(f"{name} isn't plain text (UTF-8).\nSave it again as a CSV or text file.")
+    except csv.Error as err:
+        raise SimError(f"{name} can't be read as a pool.\nIts CSV is broken: {err}.")
+    except ValueError:
+        raise SimError(f"{name} can't be read as a pool.\nCheck that every quantity is a whole number.")
+    if not entries:
+        raise SimError(f"No cards found in {path}")
+    return entries
+
+
+def parse_pool(path):
     text = Path(path).read_text(encoding="utf-8-sig")
     lines = [l for l in text.splitlines() if l.strip()]
     entries = []
     if lines and "," in lines[0] and "name" in lines[0].lower():
-        for row in csv.DictReader(lines):
+        reader = csv.DictReader(lines)
+        for row in reader:
+            if None in row:
+                raise SimError(f"{Path(path).name} can't be read as a pool.\nThis line has more columns than the first "
+                               f"line: {lines[reader.line_num - 1][:80]}")
             row = {(k or "").strip().lower(): (v or "").strip() for k, v in row.items()}
             name = row.get("name")
             if not name:
@@ -103,8 +125,6 @@ def load_pool(path):
                                 "set": m.group(3) or "", "number": m.group(4) or "", "id": ""})
             else:
                 entries.append({"qty": 1, "name": line, "set": "", "number": "", "id": ""})
-    if not entries:
-        raise SimError(f"No cards found in {path}")
     return entries
 
 
@@ -496,14 +516,23 @@ def finish_decks(result, my_pool, opp_pool, out_dir):
     return True
 
 
-def build_decks(mine, opp, out_dir, model=DEFAULT_MODEL, notes="", progress=no_progress):
+def check_no_decks(out_dir, so="nothing was built. Make a new matchup for new decks"):
+    """SimError if out_dir has any decks. A save that was cut off halfway leaves deck files without a plan.json."""
+    if (out_dir / "plan.json").exists() or any((out_dir / "decks").glob("*.dck")):
+        raise SimError(f"{out_dir.name} already has deck files, so {so}.")
+
+
+def build_decks(mine, opp, out_dir, model=DEFAULT_MODEL, notes="", progress=no_progress, replace=True):
     """Have Claude build the decks for two pool files and write them to out_dir. For build and the desktop app.
 
     progress(step, counts) is called at each step: "pools" once both are read (counts is then how many cards each
     file lists, else None), "cards" once the card text is there, "building" before each request to Claude, and
     "checked" once every deck fits its pool. Decks that still don't after two fixes raise a SimError with problems.
+    replace=False never touches decks that are in out_dir: they are a SimError, before anything is fetched if possible.
     """
     out_dir = Path(out_dir)
+    if not replace:
+        check_no_decks(out_dir)
     my_pool, opp_pool = prepare_pools(mine, opp, out_dir, progress)
     prompt = build_user_prompt(my_pool, opp_pool, notes)
     api_key = os.environ.get("ANTHROPIC_API_KEY")
@@ -535,6 +564,8 @@ def build_decks(mine, opp, out_dir, model=DEFAULT_MODEL, notes="", progress=no_p
         ]
     progress("checked", None)
     print("\nAnalysis:\n" + result.get("analysis", ""))
+    if not replace:
+        check_no_decks(out_dir, "the new decks weren't saved. Claude's reply is still in claude_reply.json")
     finish_decks(result, my_pool, opp_pool, out_dir)
 
 

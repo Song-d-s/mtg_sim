@@ -15,13 +15,14 @@ import sealed_sim
 from sealed_sim import SimError
 
 SETUP = {"my_pool": "", "opponent_pool": "", "notes": ""}  # matchup.json's keys; it may hold others
+WRITTEN = ("matchup.json", "card_cache.json", "pools.json", "claude_reply.json", "decks", "decks.md", "plan.json")
 LOG_RE = re.compile(r"m(\d+)_o(\d+)_b\d+\.log")  # a batch log of sim, not of a test game or of goldfish
 
 
 class Matchup(NamedTuple):
     path: Path
     status: str
-    win_rate: float | None  # of the pair tested last
+    win_rate: float | None  # of the pair tested last; None for a tested matchup if nothing tells which pair that is
     pair: str
     changed: str
 
@@ -67,12 +68,17 @@ def read_matchup(path, changed):
 
 
 def latest_result(path):
-    """(win rate, pair) of the tested pair with the newest batch log, or None if the current decks have no result."""
+    """(win rate, pair) of the pair tested last: the one with the newest batch log that results.csv can include.
+    (None, "") if several are tested and no log tells, or None if the decks as they are now have no result."""
     results = path / "results.csv"
-    if not results.exists() or results.stat().st_mtime < (path / "plan.json").stat().st_mtime:
+    if not results.exists():
+        return None
+    saved = results.stat().st_mtime
+    if saved < (path / "plan.json").stat().st_mtime:
         return None
     plan = read_plan(path)
-    mine, theirs = ([deck["label"] for deck in plan[side]] for side in ("mine", "theirs"))
+    mine, theirs = ([deck["label"] if unchanged_since(saved, path, deck["file"]) else None for deck in plan[side]]
+                    for side in ("mine", "theirs"))
     tested = {}  # by the pair's numbers in its log names
     with open(results, newline="", encoding="utf-8") as fh:
         for row in csv.DictReader(fh):
@@ -82,13 +88,24 @@ def latest_result(path):
                 if not 0 <= rate <= 1:
                     raise ValueError("not a win rate")
                 tested[mine.index(me) + 1, theirs.index(opp) + 1] = rate, f"{me} against {opp}"
-    played = dict.fromkeys(tested, 0)
+    if len(tested) < 2:
+        return next(iter(tested.values()), None)
+    played = {}
     for log in (path / "logs").glob("m*.log"):
         m = LOG_RE.fullmatch(log.name)
         pair = m and (int(m[1]), int(m[2]))
-        if pair in played:
-            played[pair] = max(played[pair], log.stat().st_mtime)
-    return tested[max(played, key=played.get)] if tested else None
+        when = log.stat().st_mtime
+        if pair in tested and when <= saved:  # a newer log is from a run that was stopped before its results
+            played[pair] = max(played.get(pair, when), when)
+    return tested[max(played, key=played.get)] if played else (None, "")
+
+
+def unchanged_since(when, path, file):
+    """Whether a deck file is there and wasn't edited after that time."""
+    try:
+        return deck_path(path, file).stat().st_mtime <= when
+    except (OSError, SimError):
+        return False
 
 
 def last_changed(path):
@@ -147,8 +164,18 @@ def read_setup(path):
         return dict(SETUP)
 
 
+def check_links(path):
+    """SimError if anything the app writes in a matchup's folder is a link out of it. The folder itself may be one."""
+    folder = path.resolve()
+    for file in (*(path / name for name in WRITTEN), *(path / "decks").glob("*.dck")):
+        if not file.resolve().is_relative_to(folder):
+            raise SimError(f"{file.name} is a link out of this matchup's folder, so nothing was saved. "
+                           "Remove the link.")
+
+
 def save_setup(path, **setup):
     """Save the pool files and notes in matchup.json. Keys this version doesn't know stay."""
+    check_links(path)
     file = path / "matchup.json"
     try:
         saved = dict(read_json(file))
@@ -159,15 +186,7 @@ def save_setup(path, **setup):
 
 def count_cards(path):
     """How many cards a pool file lists. SimError if it can't be read."""
-    name = Path(path).name
-    try:
-        return sum(entry["qty"] for entry in sealed_sim.load_pool(path))
-    except OSError as error:
-        raise SimError(explain(error))
-    except UnicodeDecodeError:
-        raise SimError(f"{name} isn't plain text (UTF-8).\nSave it again as a CSV or text file.")
-    except (ValueError, csv.Error):
-        raise SimError(f"{name} can't be read as a pool.\nCheck that every quantity is a whole number.")
+    return sum(entry["qty"] for entry in sealed_sim.load_pool(path))
 
 
 # The decks
@@ -185,16 +204,22 @@ def read_plan(path):
         raise SimError("This matchup's plan.json is missing or damaged, so its decks can't be shown.")
 
 
+def deck_path(path, file):
+    """A deck file that plan.json names. SimError if it isn't in the decks folder."""
+    decks = (path / "decks").resolve()
+    if set(file) & set("/\\\0") or (decks / file).resolve().parent != decks:
+        raise SimError(f"The deck file {file!r} isn't in this matchup's decks folder.")
+    return decks / file
+
+
 def read_cards(path, file):
     """The main deck in a .dck file: ("Creatures", [(count, name, mana cost), ...]), then Other spells and Lands.
 
     Types and costs come from pools.json. A card that isn't there is an other spell with no cost.
     """
-    decks = (path / "decks").resolve()
-    if set(file) & set("/\\\0") or (decks / file).resolve().parent != decks:
-        raise SimError(f"The deck file {file!r} isn't in this matchup's decks folder.")
+    file = deck_path(path, file)
     try:
-        text = (decks / file).read_text(encoding="utf-8-sig", errors="replace")
+        text = file.read_text(encoding="utf-8-sig", errors="replace")
     except OSError as error:
         raise SimError(explain(error))
     known = card_info(path)

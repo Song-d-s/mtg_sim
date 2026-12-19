@@ -4,29 +4,14 @@ from datetime import datetime
 from PySide6.QtCore import QSettings, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
-                               QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox,
+                               QFrame, QHBoxLayout, QHeaderView, QLineEdit, QMainWindow, QMessageBox,
                                QPlainTextEdit, QPushButton, QSizePolicy, QStackedWidget, QTableWidget,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
 import sealed_sim
 from desktop import look, matchups
-from desktop.matchup_page import Build, MatchupPage, has_key, heading, key_notice
+from desktop.matchup_page import MatchupPage, Task, add_row, has_key, heading, key_notice, run_build
 from sealed_sim import SimError
-
-
-def add_row(form, title, field, line=None):
-    """Add a field with its label above it. line is the layout the field is in, if it shares its line.
-    Returns the row's layout, for anything below the field."""
-    label = QLabel(title)
-    label.setBuddy(field)
-    row = QVBoxLayout(spacing=4)
-    row.addWidget(label)
-    if line:
-        row.addLayout(line)
-    else:
-        row.addWidget(field)
-    form.addLayout(row)
-    return row
 
 
 class FormDialog(QDialog):
@@ -121,13 +106,14 @@ class SettingsDialog(FormDialog):
 
 
 class MatchupDialog(FormDialog):
-    """Asks for a matchup's name, pools and notes. Build decks saves them in its folder, self.path.
-    For a matchup that has its folder already, path is that folder and the name is fixed."""
+    """Asks for a matchup's name, pools and notes. Build decks saves them in its folder: then that is self.path, and
+    self.setup what was saved. For a matchup that has its folder already, path is that folder and the name is fixed."""
 
     def __init__(self, folder, path, parent):
         super().__init__("Change pools or notes" if path else "New matchup", parent)
         self.folder, self.path = folder, path
-        self.problems = {}  # {field: what's wrong with it}
+        self.reads = {}  # {pool field: the Task that reads its file now}
+        self.waiting = False  # whether Build decks waits for the reads
         setup = matchups.read_setup(path) if path else matchups.SETUP
         if not has_key():
             self.form.addWidget(key_notice())
@@ -138,13 +124,16 @@ class MatchupDialog(FormDialog):
                                                                 setup["opponent_pool"])
         self.notes = QPlainTextEdit(setup["notes"], tabChangesFocus=True)
         self.notes.setFixedHeight(76)
-        add_row(self.form, "No&tes for Claude (optional)", self.notes)
+        self.status = look.plain_label("", "small")  # always there, so the dialog doesn't grow for it
+        add_row(self.form, "No&tes for Claude (optional)", self.notes).addWidget(self.status)
         self.build_button = self.finish()
         self.build_button.setText("Build decks")
         self.build_button.setEnabled(has_key())
+        self.problems = dict.fromkeys((self.name, self.my_pool, self.opponent_pool), "")
+        for field in (*self.problems, self.notes):
+            field.textChanged.connect(self.stop_waiting)  # Build decks goes on only with what it was pressed for
         if path:
-            self.count_pools()
-            self.show_problems()
+            self.read_pools(self.my_pool, self.opponent_pool)
 
     def add_pool(self, title, name, path):
         edit, button, row = self.add_path(title, path, lambda path: QFileDialog.getOpenFileName(
@@ -152,58 +141,93 @@ class MatchupDialog(FormDialog):
         edit.setPlaceholderText("CSV export or a list like 2 Serra Angel")
         count = look.plain_label("", "small")
         row.addWidget(count)
-        edit.textChanged.connect(count.clear)
-        edit.editingFinished.connect(self.check_pools)
-        button.clicked.connect(self.check_pools)  # after add_path's own, which fills the field
+        edit.textChanged.connect(lambda: self.forget(edit, count))
+        edit.editingFinished.connect(lambda: self.read_pools(edit))
+        button.clicked.connect(lambda: self.read_pools(edit))  # after add_path's own, which fills the field
         return edit, count
 
-    def check_pools(self):
-        """Read the pools, once no mouse button is down: a message makes the dialog grow, and that would move the
-        button being clicked."""
-        if QApplication.mouseButtons():
-            QTimer.singleShot(50, self, self.check_pools)
-            return
-        self.count_pools()
-        self.show_problems()
+    def forget(self, field, count):
+        """A pool field changed: what is known about its file, or still being read, is about another one."""
+        self.reads.pop(field, None)
+        self.problems[field] = ""
+        count.clear()
 
-    def count_pools(self):
-        """Show how many cards each pool file lists, and note what's wrong with it. An empty field is fine for now."""
-        for field, count in ((self.my_pool, self.my_count), (self.opponent_pool, self.opponent_count)):
-            self.problems.pop(field, None)
+    def read_pools(self, *fields):
+        """Read these fields' files in the background, so a slow drive can't freeze the window. No file is fine."""
+        for field in fields:
             if field.text():
-                try:
-                    count.setText(matchups.cards(matchups.count_cards(field.text())))
-                except SimError as error:
-                    self.problems[field] = str(error)
+                read = self.reads[field] = Task()
+                read.finished.connect(self.show_pools)
+                read.start(matchups.count_cards, field.text())
+        if not any(field.text() for field in fields):
+            self.show_pools()
+        elif self.waiting:
+            self.status.setText("Reading the pools...")
+            look.announce(self.status, self.status.text())
 
-    def show_problems(self):
-        self.error.show_error("\n".join(self.problems.values()))
-
-    def accept(self):
-        path, self.problems = self.path, {}
-        if not path:
-            try:
-                path = matchups.new_path(self.folder, self.name.text())
-            except SimError as error:
-                self.problems[self.name] = str(error)
-        self.count_pools()
-        for field, whose in ((self.my_pool, "your"), (self.opponent_pool, "the opponent's")):
-            if not field.text():
-                self.problems[field] = f"Choose {whose} pool."
-        if not self.problems:
-            try:
-                if not self.path:
-                    path.mkdir()
-                    self.path = path
-                    self.name.setReadOnly(True)  # if saving fails below, the next try uses this folder
-                matchups.save_setup(path, my_pool=self.my_pool.text(), opponent_pool=self.opponent_pool.text(),
-                                    notes=self.notes.toPlainText())
+    def show_pools(self):
+        """Show how many cards each pool that was read has, or what's wrong with it. Then Build decks can go on."""
+        if QApplication.mouseButtons():  # a message makes the dialog grow, and that would move what is being clicked
+            QTimer.singleShot(50, self, self.show_pools)
+            return
+        for field, count in ((self.my_pool, self.my_count), (self.opponent_pool, self.opponent_count)):
+            if field in self.reads and self.reads[field].error is not None:
+                read = self.reads.pop(field)
+                self.problems[field] = read.error
+                count.setText("" if read.error else matchups.cards(read.result))
+        waited = self.waiting
+        if waited:
+            if self.reads:
+                return
+            self.stop_waiting()
+            if not any(self.problems.values()):
+                self.save()
+            if not any(self.problems.values()):
                 super().accept()
                 return
-            except OSError as error:
-                self.problems[self.name] = matchups.explain(error)
-        self.show_problems()
-        next(iter(self.problems)).setFocus()
+        message = "\n".join(filter(None, self.problems.values()))
+        if waited or message != self.error.text():
+            self.error.show_error(message)
+        if waited:
+            next(field for field, problem in self.problems.items() if problem).setFocus()
+
+    def accept(self):
+        """Build decks: check everything, with both files read again because they may have changed since."""
+        self.problems = {self.name: "", self.my_pool: "" if self.my_pool.text() else "Choose your pool.",
+                         self.opponent_pool: "" if self.opponent_pool.text() else "Choose the opponent's pool."}
+        if not self.path:
+            try:
+                matchups.new_path(self.folder, self.name.text())
+            except SimError as error:
+                self.problems[self.name] = str(error)
+        self.waiting = True
+        self.build_button.setEnabled(False)
+        self.read_pools(self.my_pool, self.opponent_pool)
+
+    def stop_waiting(self):
+        self.waiting = False
+        self.status.clear()
+        self.build_button.setEnabled(has_key())
+
+    def reject(self):
+        self.stop_waiting()  # or a read that ends before the dialog is gone would still start the build
+        super().reject()
+
+    def save(self):
+        """Save the values in the matchup's folder. A new matchup gets its folder now."""
+        self.setup = {"my_pool": self.my_pool.text(), "opponent_pool": self.opponent_pool.text(),
+                      "notes": self.notes.toPlainText()}
+        try:
+            if self.path:
+                sealed_sim.check_no_decks(self.path)  # they keep the pools and notes they were built with
+            else:
+                path = matchups.new_path(self.folder, self.name.text())
+                path.mkdir()
+                self.path = path
+                self.name.setReadOnly(True)  # if saving fails below, the next try uses this folder
+            matchups.save_setup(self.path, **self.setup)
+        except (SimError, OSError) as error:
+            self.problems[self.name] = matchups.explain(error)
 
 
 class MatchupList(QWidget):
@@ -279,8 +303,9 @@ class MatchupList(QWidget):
         self.table.setRowCount(0)
         self.table.setRowCount(len(rows))
         for i, row in enumerate(rows):
+            missing = "See results.txt" if row.status == "Tested" else "No result"
             for column, value, color in ((0, row.path.name, "bright_gold"), (1, row.status, "text"),
-                                         (2, "" if row.pair else "No result", "secondary"), (3, row.changed, "text")):
+                                         (2, "" if row.pair else missing, "secondary"), (3, row.changed, "text")):
                 item = QTableWidgetItem(value)
                 item.setForeground(QColor(look.COLORS[color]))
                 self.table.setItem(i, column, item)
@@ -312,7 +337,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.new_settings = new_settings
         self.build = build
-        self.building = None  # the Build that is running; only one at a time
+        self.building = None  # the Task of the build that is running; only one at a time
         self.errors = {}  # {matchup folder: what went wrong in its last build}, while the app runs
         self.leaving = False
         self.setWindowTitle("Sealed deck sim")
@@ -355,7 +380,7 @@ class MainWindow(QMainWindow):
     def open_matchup(self, path, building=False):
         page = MatchupPage(path, self.errors.get(path, ""), building)
         page.back.connect(self.show_list)
-        page.build.connect(lambda: self.start_build(path))
+        page.build.connect(lambda setup: self.start_build(path, setup))
         page.change.connect(lambda: self.edit_matchup(path))
         self.show_page(page)
         page.setFocus()
@@ -363,19 +388,21 @@ class MainWindow(QMainWindow):
     def edit_matchup(self, path):
         """Ask for a matchup's pools and notes, then build its decks. path is None for a new matchup."""
         dialog = MatchupDialog(self.matchup_folder(), path, self)
-        dialog.accepted.connect(lambda: self.start_build(dialog.path))
+        dialog.accepted.connect(lambda: self.start_build(dialog.path, dialog.setup))
         dialog.open()
 
-    def start_build(self, path):
+    def start_build(self, path, setup):
+        """Build a matchup's decks with exactly these pools and notes, whatever its matchup.json says by now."""
         self.errors.pop(path, None)
         self.open_matchup(path, building=True)
-        self.building = Build()
+        self.building = Task()
         self.building.step.connect(self.page.show_step)
         self.building.finished.connect(self.finish_build)
-        self.building.start(self.build, path, self.new_settings().value("model", sealed_sim.DEFAULT_MODEL, str))
+        model = self.new_settings().value("model", sealed_sim.DEFAULT_MODEL, str)
+        self.building.start(run_build, self.build, path, setup, model, self.building.step.emit)
 
-    def finish_build(self, error):
-        self.building = None
+    def finish_build(self):
+        error, self.building = self.building.error, None
         path = self.page.path  # still the matchup being built: nothing leaves its page during a build
         if error:
             self.errors[path] = error

@@ -22,6 +22,18 @@ CARDS = {"Serra Angel": ("Creature — Angel", "{3}{W}{W}", 5), "Healer's Hawk":
          "Shatterskull Smashing": ("Sorcery // Land", "{X}{R}{R}", 2)}
 
 
+def make_link(path, target):
+    """A link to a file or folder. To a folder on Windows it's a junction, which needs no special rights."""
+    try:
+        if os.name == "nt" and target.is_dir():
+            import _winapi
+            _winapi.CreateJunction(str(target), str(path))
+        else:
+            path.symlink_to(target)
+    except OSError:
+        raise unittest.SkipTest("This user can't make links")
+
+
 def decided(wins, losses, play=None, draw=None):
     """A pair's stats for sealed_sim.report. play and draw are (wins, games) with a known first player."""
     stats = dict(sealed_sim.EMPTY_STATS, me=wins, opp=losses)
@@ -58,7 +70,8 @@ class MatchupsTest(unittest.TestCase):
                      "main": [{"count": 40, "name": "Forest"}]} for deck in names]
         sealed_sim.write_decks({"analysis": "Deep in white.", "my_decks": decks(mine),
                                 "opponent_decks": decks(theirs)}, path)
-        self.at(path / "plan.json", 2026, 12, 1)
+        for file in (path / "plan.json", *(path / "decks").iterdir()):
+            self.at(file, 2026, 12, 1)
         return path
 
     def add_results(self, path, stats, logs=()):
@@ -121,6 +134,41 @@ class ListTest(MatchupsTest):
         self.assertEqual(self.row(), ("Tested", 0.8, "Me1 WU Flyers against Opp2 BG Value"))
         self.at(path / "logs" / "m2_o1_b001.log", 2026, 12, 1, 16)
         self.assertEqual(self.row(), ("Tested", 0.7, "Me2 GW Tokens against Opp1 BR Aggro"))
+
+    def test_logs_newer_than_the_results_do_not_count(self):
+        # A new run that was stopped leaves logs, but its games aren't in results.csv yet.
+        path = self.add_results(self.built(), {(0, 0): decided(9, 1), (0, 1): decided(8, 2)},
+                                [("m1_o1_b001.log", 9), ("m1_o2_b001.log", 8), ("m1_o2_b002.log", 8)])
+        self.at(path / "logs" / "m1_o2_b001.log", 2026, 12, 3)
+        self.assertEqual(self.row(), ("Tested", 0.9, "Me1 WU Flyers against Opp1 BR Aggro"))
+        self.at(path / "logs" / "m1_o2_b002.log", 2026, 12, 2)  # the same moment is old enough
+        self.assertEqual(self.row(), ("Tested", 0.8, "Me1 WU Flyers against Opp2 BG Value"))
+
+    def test_without_a_usable_log_the_latest_of_several_pairs_is_not_guessed(self):
+        path = self.add_results(self.built(), {(0, 0): decided(9, 1), (0, 1): decided(8, 2)})
+        self.assertEqual(self.row(), ("Tested", None, ""))
+        (path / "logs" / "m1_o2_b001.log").write_text("log", encoding="utf-8")  # newer than the results
+        self.assertEqual(self.row(), ("Tested", None, ""))
+        self.add_results(path, {(0, 1): decided(8, 2)})
+        self.assertEqual(self.row(), ("Tested", 0.8, "Me1 WU Flyers against Opp2 BG Value"))  # the only one
+
+    def test_a_pair_counts_only_while_both_its_decks_are_as_tested(self):
+        stats = {(0, 0): decided(9, 1), (1, 0): decided(7, 3), (1, 1): decided(6, 4)}
+        path = self.add_results(self.built(), stats, [("m1_o1_b001.log", 9), ("m2_o1_b001.log", 8),
+                                                      ("m2_o2_b001.log", 7)])
+        decks = path / "decks"
+        self.at(decks / "me1_WU-Flyers.dck", 2026, 12, 2)  # the same moment is old enough
+        self.assertEqual(self.row()[1], 0.9)
+        self.at(decks / "me1_WU-Flyers.dck", 2026, 12, 3)  # edited since
+        self.assertEqual(self.row(), ("Tested", 0.7, "Me2 GW Tokens against Opp1 BR Aggro"))
+        (decks / "opp1_BR-Aggro.dck").unlink()
+        self.assertEqual(self.row(), ("Tested", 0.6, "Me2 GW Tokens against Opp2 BG Value"))
+        plan = json.loads((path / "plan.json").read_text(encoding="utf-8"))
+        (decks / "opp2_BG-Value.dck").rename(path / "opp2.dck")  # there and old enough, but not in decks
+        plan["theirs"][1]["file"] = "../opp2.dck"
+        (path / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        self.at(path / "plan.json", 2026, 12, 1)
+        self.assertEqual(self.row(), ("Decks built", None, ""))
 
     def test_results_from_before_the_decks_do_not_count(self):
         path = self.add_results(self.built(), {(0, 0): decided(9, 1)})
@@ -250,36 +298,57 @@ class SetupTest(MatchupsTest):
                 self.assertEqual(matchups.read_setup(path), dict(empty, my_pool="a", opponent_pool="b"))
 
 
-class CountCardsTest(MatchupsTest):
-    def count(self, content):
-        path = self.dir / "pool.csv"
-        path.write_bytes(content)
-        return matchups.count_cards(path)
-
-    def refused(self, path):
+class LinkTest(MatchupsTest):
+    def refused(self, act, *args, **kwargs):
         with self.assertRaises(SimError) as cm:
-            matchups.count_cards(path)
+            act(*args, **kwargs)
         return str(cm.exception)
 
-    def test_counts_every_copy_the_file_lists(self):
-        self.assertEqual(self.count(b"Quantity,Name\n2,Horta\n1,Forest\n,Bolt\n"), 4)
-        self.assertEqual(self.count("2 Æther Vial\nHorta\n".encode("utf-8-sig")), 3)
+    def test_a_link_out_of_the_matchup_is_refused_and_nothing_is_written(self):
+        outside = self.dir / "outside"
+        outside.mkdir()
+        for name in ("matchup.json", "card_cache.json", "pools.json", "claude_reply.json", "decks.md", "plan.json",
+                     "decks", "decks/me1_A.dck"):
+            for there in (True, False):  # a link to something that isn't there would create it
+                with self.subTest(name, there=there):
+                    path = self.matchup(f"{Path(name).name} {there}")
+                    target = outside / f"{there} {Path(name).name}"
+                    target.mkdir() if name == "decks" else target.write_text("{}", encoding="utf-8")
+                    (path / name).parent.mkdir(exist_ok=True)
+                    make_link(path / name, target)
+                    if not there:
+                        target.rmdir() if name == "decks" else target.unlink()
+                    message = self.refused(matchups.check_links, path)
+                    self.assertIn(f"{Path(name).name} is a link", message)
+                    self.assertEqual(self.refused(matchups.save_setup, path, my_pool="a"), message)
+                    self.assertEqual(target.exists(), there)
+                    if there:
+                        self.assertEqual(list(target.iterdir()) if name == "decks" else target.read_text("utf-8"),
+                                         [] if name == "decks" else "{}")
+                    if name != "matchup.json":
+                        self.assertFalse((path / "matchup.json").exists())
 
-    def test_a_pool_that_cannot_be_read_is_explained_in_plain_words(self):
+    def test_the_matchup_folder_itself_may_be_a_link(self):
+        self.built("Real")
+        make_link(self.dir / "Week 6", self.dir / "Real")
+        matchups.check_links(self.dir / "Week 6")
+        matchups.save_setup(self.dir / "Week 6", my_pool="a", opponent_pool="b", notes="")
+        self.assertEqual(matchups.read_setup(self.dir / "Real")["my_pool"], "a")
+
+    def test_a_link_that_stays_in_the_matchup_is_fine(self):
+        path = self.matchup("Week 6", real={})
+        make_link(path / "matchup.json", path / "real.json")
+        matchups.save_setup(path, my_pool="a", opponent_pool="b", notes="")
+        self.assertIn('"a"', (path / "real.json").read_text(encoding="utf-8"))
+
+
+class CountCardsTest(MatchupsTest):
+    def test_counts_every_copy_the_file_lists(self):
         path = self.dir / "pool.csv"
-        self.assertTrue(self.refused(path).startswith("Can't open pool.csv: "))
-        self.assertTrue(self.refused(self.dir).startswith(f"Can't open {self.dir.name}: "))
-        for content, part in ((b"Quantity,Name\ntwo,Horta\n", "every quantity is a whole number"),
-                              (b"Quantity,Name\n1.5,Horta\n", "every quantity is a whole number"),
-                              ("2 Æther Vial".encode("cp1252"), "isn't plain text (UTF-8)"),
-                              (b"PK\x03\x04\xff\xfe", "isn't plain text (UTF-8)")):
-            with self.subTest(content):
-                path.write_bytes(content)
-                message = self.refused(path)
-                self.assertIn("pool.csv", message)
-                self.assertIn(part, message)
-        path.write_bytes(b"")
-        self.assertEqual(self.refused(path), f"No cards found in {path}")
+        for content, count in ((b"Quantity,Name\n2,Horta\n1,Forest\n,Bolt\n", 4),
+                               ("2 Æther Vial\nHorta\n".encode("utf-8-sig"), 3)):
+            path.write_bytes(content)
+            self.assertEqual(matchups.count_cards(path), count)
 
 
 class DecksTest(MatchupsTest):

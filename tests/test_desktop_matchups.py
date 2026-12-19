@@ -18,10 +18,11 @@ from unittest import mock
 os.environ["QT_QPA_PLATFORM"] = "offscreen"  # before any Qt import: no test may open a real window
 
 try:
-    from PySide6.QtCore import QSettings, Qt
+    from PySide6.QtCore import QSettings, Qt, QTimer
     from PySide6.QtGui import QAccessible
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QApplication, QDialogButtonBox, QLabel, QMessageBox, QProgressBar, QPushButton
+    from PySide6.QtWidgets import (QApplication, QDialogButtonBox, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
+                                   QProgressBar, QPushButton)
     from shiboken6 import isValid
 except ModuleNotFoundError as exc:
     if exc.name != "PySide6":  # a broken install must fail, not skip
@@ -87,8 +88,9 @@ class FakeBuild:
     def __init__(self):
         self.calls, self.todo, self.thread = [], queue.Queue(), None
 
-    def __call__(self, mine, opp, out_dir, model, notes, progress):
+    def __call__(self, mine, opp, out_dir, model, notes, progress, replace):
         self.calls.append((mine, opp, out_dir, model, notes))
+        assert replace is False  # the app never builds over decks
         self.thread = threading.current_thread()
         while True:
             step = self.todo.get(timeout=30)
@@ -183,6 +185,34 @@ class ScreensTest(unittest.TestCase):
         dialog.opponent_pool.setText(str(opp or self.opp))
         dialog.notes.setPlainText(notes)
 
+    def press_build(self, dialog):
+        """Press Build decks and wait until both pools are read."""
+        dialog.build_button.click()
+        self.wait(lambda: self.window.building or not dialog.waiting)
+
+    def wait_for_reads(self):
+        """Wait until the threads that read pools are gone. Their answers have arrived then."""
+        self.wait(lambda: set(threading.enumerate()) <= {threading.main_thread(), self.build.thread})
+
+    def leave(self, dialog):
+        """Leave the pool field that was typed in and wait until its file is read."""
+        dialog.notes.setFocus()
+        self.wait_for_reads()
+
+    def hold_reads(self, only=None):
+        """Pool reads, or only those of one file, wait until the returned event is set."""
+        go, real = threading.Event(), matchups.count_cards
+
+        def count_cards(path):
+            if only in (None, path):
+                go.wait(30)
+            return real(path)
+        held = mock.patch.object(matchups, "count_cards", count_cards)
+        held.start()
+        self.addCleanup(held.stop)
+        self.addCleanup(go.set)
+        return go
+
     def type_over(self, field, text):
         field.setFocus()
         field.selectAll()
@@ -258,7 +288,7 @@ class MatchupListTest(ScreensTest):
             if name == "Tested":
                 (path / "results.csv").write_text("my_deck,opponent_deck,my_wins,opp_wins,win_pct,blend_win_pct\n"
                                                   "Me1 WU Flyers,Opp1 BR Aggro,6,4,0.6,0.542\n", encoding="utf-8")
-            for file in path.glob("*.*"):
+            for file in path.rglob("*.*"):
                 stamp = time.mktime((2020, 5, day, 12, 0, 0, 0, 0, -1))
                 os.utime(file, (stamp, stamp))
         screen = self.open()
@@ -273,6 +303,15 @@ class MatchupListTest(ScreensTest):
             self.assert_text_fits(self.window)
         self.assertEqual([screen.table.horizontalHeaderItem(i).text() for i in range(4)],
                          ["Name", "Status", "Latest win rate", "Last changed"])
+
+    def test_several_results_without_logs_point_to_the_report(self):
+        path = self.built()
+        (path / "results.csv").write_text("my_deck,opponent_deck,my_wins,opp_wins,win_pct\n"
+                                          "Me1 WU Flyers,Opp1 BR Aggro,6,4,0.6\nMe1 WU Flyers,Opp2 BG Value,1,9,0.1\n",
+                                          encoding="utf-8")
+        screen = self.open()
+        self.assertEqual(self.rows()[0][1:3], ["Tested", "See results.txt"])
+        self.assertIsNone(screen.table.cellWidget(0, 2))
 
     def test_a_matchup_opens_with_enter_or_a_click_and_the_list_comes_back_on_it(self):
         for name in ("Week 5", "Week 6"):
@@ -328,9 +367,9 @@ class MatchupDialogTest(ScreensTest):
         dialog = self.new_dialog()
         self.fill(dialog, notes=MARKUP + "\nline 2")
         self.nothing_happened()
-        dialog.build_button.click()
-        self.assertFalse(dialog.isVisible())
+        self.press_build(dialog)
         self.wait(lambda: self.build.thread)
+        self.assertIsNone(app.activeModalWidget())
         path = self.folder / "Week 6"
         self.assertEqual(matchups.read_setup(path), {"my_pool": str(self.mine), "opponent_pool": str(self.opp),
                                                      "notes": MARKUP + "\nline 2"})
@@ -362,7 +401,7 @@ class MatchupDialogTest(ScreensTest):
         with mock.patch.object(matchups, "count_cards", wraps=matchups.count_cards) as count:
             self.type_over(dialog.my_pool, self.mine)
             count.assert_not_called()
-            dialog.notes.setFocus()
+            self.leave(dialog)
             count.assert_called_once_with(str(self.mine))
             self.assertEqual(dialog.my_count.text(), "3 cards")
             QTest.keyClicks(dialog.my_pool, "x")
@@ -377,6 +416,7 @@ class MatchupDialogTest(ScreensTest):
         for picked in (str(self.opp), ""):  # "" when the file dialog is cancelled
             with mock.patch.object(desktop_window.QFileDialog, "getOpenFileName", return_value=(picked, "")):
                 browse[1].click()
+            self.wait_for_reads()
             self.assertEqual((dialog.opponent_pool.text(), dialog.opponent_count.text()), (str(self.opp), "1 card"))
 
     def test_a_bad_pool_is_explained_at_once_and_the_message_goes_when_it_is_fixed(self):
@@ -387,18 +427,105 @@ class MatchupDialogTest(ScreensTest):
         for path in (bad, self.dir / "gone.csv"):
             with self.subTest(path.name):
                 self.type_over(dialog.my_pool, path)
-                dialog.notes.setFocus()
-                app.processEvents()
+                self.leave(dialog)
                 self.assertTrue(dialog.error.isVisible())
                 self.assertIn(path.name, dialog.error.text())
                 self.assertEqual(self.announced()[-1], dialog.error.text())
                 self.assertEqual(dialog.error.size().expandedTo(dialog.error.sizeHint()), dialog.error.size())
-                dialog.build_button.click()
+                self.press_build(dialog)
                 self.assertTrue(dialog.isVisible())
         self.nothing_happened()
         self.type_over(dialog.my_pool, self.mine)
-        dialog.notes.setFocus()
+        self.leave(dialog)
         self.assertFalse(dialog.error.isVisible())
+
+    def test_a_pool_file_that_is_fixed_builds_without_choosing_it_again(self):
+        self.mine.write_text("Quantity,Name\n1,Card,extra\n", encoding="utf-8")
+        dialog = self.new_dialog()
+        self.fill(dialog)
+        self.press_build(dialog)
+        self.assertIn("mine.csv can't be read as a pool", dialog.error.text())
+        self.assertIs(dialog.focusWidget(), dialog.my_pool)
+        self.assertTrue(dialog.build_button.isEnabled())
+        self.nothing_happened()
+        self.mine.write_text("Quantity,Name\n1,Card\n", encoding="utf-8")
+        self.press_build(dialog)
+        self.wait(lambda: self.build.thread)
+
+    def test_build_decks_reads_the_pools_without_freezing_the_window(self):
+        dialog = self.new_dialog()
+        self.fill(dialog)
+        go, ticks = self.hold_reads(), []
+        dialog.build_button.click()
+        QTimer.singleShot(0, lambda: ticks.append(1))
+        self.wait(lambda: ticks)
+        self.assertFalse(dialog.build_button.isEnabled())
+        self.assertIn("Reading the pools...", texts(dialog))
+        self.assertEqual(self.announced(), ["Reading the pools..."])
+        self.assertTrue(dialog.isVisible())
+        self.nothing_happened()
+        go.set()
+        self.wait(lambda: self.build.thread)
+        self.assertEqual(self.build.calls[0][:2], (str(self.mine), str(self.opp)))
+
+    def test_closing_the_dialog_while_the_pools_are_read_starts_nothing(self):
+        def cancel(dialog):
+            dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Cancel).click()
+        for close in (cancel, lambda dialog: QTest.keyClick(dialog, Key.Key_Escape), lambda dialog: dialog.close()):
+            for done in (False, True):  # whether the answers are already on their way when the dialog closes
+                dialog = self.new_dialog()
+                self.fill(dialog)
+                go, before = self.hold_reads(), set(threading.enumerate())
+                with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                    dialog.build_button.click()
+                    reads = set(threading.enumerate()) - before
+                    self.assertEqual(len(reads), 2)
+                    if not done:
+                        close(dialog)
+                    go.set()
+                    for read in reads:
+                        read.join(10)
+                    if done:
+                        close(dialog)
+                    self.wait_for_reads()
+                self.assertIsNone(app.activeModalWidget())
+                self.assertEqual(stderr.getvalue(), "")
+                self.nothing_happened()
+                self.assertIsNone(self.window.page)
+
+    def test_an_edit_while_the_pools_are_read_takes_build_decks_back(self):
+        for name in ("name", "my_pool", "notes"):
+            with self.subTest(name):
+                dialog = self.new_dialog()
+                self.fill(dialog)
+                go = self.hold_reads()
+                dialog.build_button.click()
+                QTest.keyClicks(getattr(dialog, name), "x")
+                self.assertTrue(dialog.build_button.isEnabled())
+                self.assertNotIn("Reading the pools...", texts(dialog))
+                go.set()
+                QTest.qWait(50)
+                self.assertTrue(dialog.isVisible())
+                self.nothing_happened()
+                dialog.reject()
+
+    def test_a_late_answer_about_another_file_is_ignored(self):
+        for left in (False, True):  # whether the field with the other file is left before the answer comes
+            with self.subTest(left=left):
+                dialog = self.new_dialog()
+                slow = self.hold_reads(only=str(self.dir / "gone.csv"))
+                self.type_over(dialog.my_pool, self.dir / "gone.csv")
+                dialog.notes.setFocus()
+                late = dialog.reads[dialog.my_pool]
+                self.type_over(dialog.my_pool, self.mine)
+                if left:
+                    dialog.notes.setFocus()
+                    self.wait(dialog.my_count.text)
+                slow.set()
+                self.wait_for_reads()
+                self.assertIn("gone.csv", late.error)
+                self.assertEqual((dialog.my_count.text(), dialog.error.isVisible()), ("3 cards" if left else "", False))
+                dialog.reject()
 
     def test_leaving_a_bad_pool_with_a_click_shows_the_message_after_the_click(self):
         # Shown while the button is down, it would make the dialog grow and move what is being clicked.
@@ -416,26 +543,36 @@ class MatchupDialogTest(ScreensTest):
         self.built("Taken")
         dialog = self.new_dialog()
         dialog.notes.setFocus()
-        dialog.build_button.click()
+        self.press_build(dialog)
         self.assertEqual(dialog.error.text(),
                          "Give the matchup a name.\nChoose your pool.\nChoose the opponent's pool.")
         self.assertIs(dialog.focusWidget(), dialog.name)
         for name, part in (("a/b", "can't contain"), ("CON", "Windows reserves"), ("Taken", "already has")):
             with self.subTest(name):
                 self.fill(dialog, name=name)
-                dialog.build_button.click()
+                self.press_build(dialog)
                 self.assertTrue(dialog.isVisible())
                 self.assertIn(part, dialog.error.text())
         self.fill(dialog, opp=self.dir / "gone.csv")
-        dialog.build_button.click()
+        self.press_build(dialog)
         self.assertIs(dialog.focusWidget(), dialog.opponent_pool)
+        self.fill(dialog, name="", mine=self.dir / "gone.csv", opp="x")
+        dialog.opponent_pool.clear()
+        self.press_build(dialog)
+        lines = dialog.error.text().split("\n")  # in the order of the fields, whichever was read first
+        self.assertEqual((lines[0], lines[1][:20], lines[2:]),
+                         ("Give the matchup a name.", "Can't open gone.csv:", ["Choose the opponent's pool."]))
+        self.type_over(dialog.my_pool, "x")
+        QTest.keyClick(dialog.my_pool, Key.Key_Backspace)
+        dialog.notes.setFocus()  # an empty field is fine until Build decks is pressed
+        self.assertNotIn("gone.csv", dialog.error.text())
         self.assertEqual(self.build.calls, [])
 
     def test_a_folder_that_cannot_be_made_is_explained(self):
         dialog = self.new_dialog()
         self.fill(dialog)
         self.folder.rmdir()
-        dialog.build_button.click()
+        self.press_build(dialog)
         self.assertTrue(dialog.isVisible())
         self.assertTrue(dialog.error.text().startswith("Can't open Week 6: "), dialog.error.text())
 
@@ -558,24 +695,55 @@ class BuildTest(ScreensTest):
         page.change_button.click()
         dialog = self.dialog()
         self.assertEqual((dialog.name.text(), dialog.name.isReadOnly()), ("Week 6", True))
+        self.wait(dialog.my_count.text)
         self.assertEqual((dialog.my_pool.text(), dialog.my_count.text()), (str(self.mine), "3 cards"))
         dialog.notes.setPlainText("New notes")
-        dialog.build_button.click()
+        self.press_build(dialog)
         self.wait(lambda: len(self.build.calls) == 2)
         self.assertEqual(self.build.calls[1],
                          (str(self.mine), str(self.opp), path, sealed_sim.DEFAULT_MODEL, "New notes"))
         saved = json.loads((path / "matchup.json").read_text(encoding="utf-8"))
         self.assertEqual((saved["games"], saved["notes"]), (500, "New notes"))
 
-    def test_pool_files_that_went_bad_are_explained_before_claude_is_asked(self):
+    def shown_setup(self):
+        """The pools and notes on the "No decks yet" page, as {what a screen reader calls the field: its text}."""
+        view = self.window.page.view
+        return {spoken(field): field.text() for field in view.findChildren(QLineEdit)} | {
+            spoken(field): field.toPlainText() for field in view.findChildren(QPlainTextEdit)}
+
+    def test_build_again_sends_the_pools_and_notes_on_the_page(self):
+        path = self.folder / "Week 6"
+        path.mkdir()
+        matchups.save_setup(path, my_pool=str(self.mine), opponent_pool=str(self.opp), notes=MARKUP + "\nline 2")
+        self.window.show_list()
+        page = self.open_row()
+        shown = {"My pool": str(self.mine), "Opponent's pool": str(self.opp),
+                 "Notes for Claude": MARKUP + "\nline 2"}
+        self.assertEqual(self.shown_setup(), shown)
+        for field in page.view.findChildren(QLineEdit) + page.view.findChildren(QPlainTextEdit):
+            self.assertTrue(field.isReadOnly())
+            field.setFocus()  # so the keyboard and a screen reader get there
+            self.assertIs(app.focusWidget(), field)
+        self.assert_text_fits(page)
+        other = self.dir / "other.csv"
+        other.write_text("1 Other\n", encoding="utf-8")
+        matchups.save_setup(path, my_pool=str(other), opponent_pool=str(other), notes="Other")
+        page.build_button.click()
+        self.wait(lambda: self.build.calls)
+        self.assertEqual(self.build.calls,
+                         [(str(self.mine), str(self.opp), path, sealed_sim.DEFAULT_MODEL, MARKUP + "\nline 2")])
+
+    def test_the_build_thread_reads_only_the_pools_it_was_given(self):
         self.fail_build(SimError("Claude API error 529"))
-        for content, part in (("Quantity,Name\ntwo,Horta\n", "whole number"), ("", "No cards found in"),
-                              (None, "Can't open mine.csv: ")):
-            self.mine.unlink() if content is None else self.mine.write_text(content, encoding="utf-8")
+        matchups.save_setup(self.folder / "Week 6", my_pool="other.csv", opponent_pool="other.csv")
+        self.window.build = sealed_sim.build_decks
+        with mock.patch.object(sealed_sim, "load_pool", wraps=sealed_sim.load_pool) as load_pool, \
+                mock.patch.object(sealed_sim, "fetch_card_data", side_effect=SimError("Far enough")), \
+                contextlib.redirect_stdout(io.StringIO()):
             self.window.page.build_button.click()
             self.end_build()
-            self.assertTrue(any(part in text for text in texts(self.window.page.view)), texts(self.window.page.view))
-        self.assertEqual(len(self.build.calls), 1)
+        self.assertIn("Far enough", texts(self.window.page.view))
+        self.assertEqual([call.args[0] for call in load_pool.call_args_list], [str(self.mine), str(self.opp)])
 
     def test_an_unexpected_error_is_a_short_message_without_the_key(self):
         for error in (ValueError(f"Invalid header value b'{FAKE_KEY}\\n'"), KeyError(FAKE_KEY), SystemExit(FAKE_KEY)):
@@ -762,29 +930,107 @@ class DecksTest(ScreensTest):
 
 
 class EngineTest(ScreensTest):
-    def test_a_matchup_the_app_built_has_the_layout_sim_reads(self):
-        """The app's own build function, with a stubbed network, and then the sim command on the same folder."""
-        requests = []
+    """The app's own build function, with a stubbed network."""
 
-        def http_json(url, payload=None, headers=None, timeout=60):
-            requests.append(url)
-            if url == sealed_sim.SCRYFALL_COLLECTION:
-                return {"data": [{"id": name, "name": name, "type_line": "Creature", "cmc": 1, "mana_cost": "{W}"}
-                                 for name in ("Serra Angel", "Pacifism", "Shock")]}
-            return {"content": [{"type": "tool_use", "id": "1", "name": "submit_decks", "input": result()}]}
+    def setUp(self):
+        super().setUp()
+        self.requests, self.during = [], lambda: None  # what happens while Claude works
+        for p in (mock.patch.object(sealed_sim, "http_json", self.http_json),
+                  mock.patch.object(sealed_sim, "time", mock.Mock()),  # its sleeps
+                  mock.patch.object(sys, "stdout", io.StringIO())):
+            p.start()
+            self.addCleanup(p.stop)
+        self.path = self.folder / "Week 6"
+
+    def http_json(self, url, payload=None, headers=None, timeout=60):
+        self.requests.append(url)
+        if url == sealed_sim.SCRYFALL_COLLECTION:
+            return {"data": [{"id": name, "name": name, "type_line": "Creature", "cmc": 1, "mana_cost": "{W}"}
+                             for name in ("Serra Angel", "Pacifism", "Shock")]}
+        self.during()
+        return {"content": [{"type": "tool_use", "id": "1", "name": "submit_decks", "input": result()}]}
+
+    def not_built(self):
+        """The open page of a matchup without decks."""
+        self.path.mkdir()
+        matchups.save_setup(self.path, my_pool=str(self.mine), opponent_pool=str(self.opp), notes="")
+        self.open(build=sealed_sim.build_decks)
+        return self.open_row()
+
+    def build_again(self):
+        self.window.page.build_button.click()
+        self.end_build()
+        return texts(self.window.page)
+
+    def deck_files(self):
+        return {file.name: file.read_text(encoding="utf-8")
+                for file in (*self.path.glob("plan.json"), *self.path.glob("decks/*"))}
+
+    def test_deck_files_without_a_plan_are_never_built_over(self):
+        self.not_built()
+        (self.path / "decks").mkdir()
+        (self.path / "decks" / "me1_WU-Flyers.dck").write_text("old", encoding="utf-8")
+        self.assertIn("Week 6 already has deck files, so nothing was built. Make a new matchup for new decks.",
+                      self.build_again())
+        self.assertEqual((self.requests, self.deck_files()), ([], {"me1_WU-Flyers.dck": "old"}))
+
+    def test_decks_another_build_made_since_the_page_opened_stay_and_are_shown(self):
+        page = self.not_built()
+        page.change_button.click()
+        dialog = self.dialog()
+        write_result(self.path, result(name="Other"))
+        before, setup = self.deck_files(), (self.path / "matchup.json").read_bytes()
+        dialog.notes.setPlainText("New notes")
+        self.press_build(dialog)  # this would make matchup.json wrong for the decks that are there
+        self.assertIn("Week 6 already has deck files", dialog.error.text())
+        dialog.reject()
+        shown = self.build_again()
+        self.assertTrue(any("already has deck files, so nothing was built" in text for text in shown), shown)
+        self.assertEqual(texts(self.window.page.view)[0], "Me1 Other")
+        self.assertEqual((self.requests, self.deck_files(), (self.path / "matchup.json").read_bytes()),
+                         ([], before, setup))
+
+    def test_decks_that_turn_up_while_claude_works_stay_and_are_shown(self):
+        self.not_built()
+        self.during = lambda: write_result(self.path, result(name="Other"))
+        self.assertIn("Week 6 already has deck files, so the new decks weren't saved. Claude's reply is still in "
+                      "claude_reply.json.", self.build_again())
+        self.assertEqual(texts(self.window.page.view)[0], "Me1 Other")
+        self.assertEqual(json.loads((self.path / "claude_reply.json").read_text(encoding="utf-8")), result())
+
+    def test_a_link_out_of_the_matchup_stops_the_build_before_anything_is_written(self):
+        self.not_built()
+        outside = self.dir / "outside.json"
+        outside.write_text("old", encoding="utf-8")
+        try:
+            (self.path / "card_cache.json").symlink_to(outside)
+        except OSError:
+            self.skipTest("This user can't make links")
+        before = sorted(self.path.iterdir())
+        shown = self.build_again()
+        self.assertTrue(any("card_cache.json is a link" in text for text in shown), shown)
+        self.assertEqual((self.requests, outside.read_text(encoding="utf-8"), sorted(self.path.iterdir())),
+                         ([], "old", before))
+
+    def test_pool_files_that_went_bad_are_explained_before_anything_is_fetched(self):
+        self.not_built()
+        for content, part in (("Quantity,Name\ntwo,Horta\n", "whole number"), ("", "No cards found in"),
+                              ("Quantity,Name\n1,Horta,extra\n", "more columns"), (None, "Can't open mine.csv: ")):
+            self.mine.unlink() if content is None else self.mine.write_text(content, encoding="utf-8")
+            shown = self.build_again()
+            self.assertTrue(any(part in text for text in shown), shown)
+        self.assertEqual(self.requests, [])
+
+    def test_a_matchup_the_app_built_has_the_layout_sim_reads(self):
         self.settings().setValue("matchup_folder", str(self.folder))
         self.window = desktop_window.MainWindow(self.settings)
         self.addCleanup(self.window.close)
         self.window.show()
-        with mock.patch.object(sealed_sim, "http_json", http_json), mock.patch.object(sealed_sim.time, "sleep"), \
-                contextlib.redirect_stdout(io.StringIO()):
-            dialog = self.new_dialog()
-            self.fill(dialog)
-            dialog.build_button.click()
-            end = time.monotonic() + 10  # not self.wait: its sleep is the one patched above
-            while self.window.building and time.monotonic() < end:
-                app.processEvents()
-        self.assertEqual(requests, [sealed_sim.SCRYFALL_COLLECTION, sealed_sim.ANTHROPIC_URL])
+        dialog = self.new_dialog()
+        self.fill(dialog)
+        self.press_build(dialog)
+        self.end_build()
+        self.assertEqual(self.requests, [sealed_sim.SCRYFALL_COLLECTION, sealed_sim.ANTHROPIC_URL])
         self.assertIn("Serra Angel", texts(self.window.page.view))
         path = self.folder / "Week 6"
         with mock.patch.object(sys, "argv", ["sealed_sim.py", "sim", "--out", str(path), "--forge", "x"]), \
