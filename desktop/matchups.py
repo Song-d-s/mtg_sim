@@ -230,7 +230,8 @@ def replace_file(file, data):
 
 
 def add_file(file, data):
-    """Write a new file that is never there in part. FileExistsError if its name is taken."""
+    """Write a new file in one step, so that there's never a part of it. FileExistsError if its name is taken.
+    Only on a drive without hard links, a part stays if it can't be written to its end."""
     with written(file, data) as new:
         try:
             os.link(new, file)
@@ -254,25 +255,33 @@ def check_free(path):
             raise HasDecks(f"{path.name} already has deck files, so nothing was built. Make a new matchup for new "
                            "decks.")
         if is_link(decks):
-            raise HasDecks(f"The decks folder in {path.name} is a link, so nothing was built. Remove the link.")
+            raise HasDecks(f"The decks folder in {path.name} is a link, so nothing was built. Move the link "
+                           "somewhere else.")
         with contextlib.suppress(FileNotFoundError):
             if any(decks.iterdir()):
-                raise HasDecks(f"{path.name} has deck files without a plan.json. {finished_decks(path)}To build there, "
-                               "remove its decks folder, or make a new matchup.")
+                raise HasDecks(f"{path.name} has a decks folder with files in it, but no plan.json. "
+                               f"{finished_decks(path)}{move_decks(path)}")
     except OSError as error:
         raise SimError(explain(error))
     check_names(path)
 
 
+def move_decks(path):
+    """How to go on. Never to delete anything: the decks folder can hold the user's own files."""
+    return f"To build in {path.name}, move its decks folder somewhere else, or make a new matchup."
+
+
 def finished_decks(path):
-    """A sentence about the newest folder with decks that a build finished but couldn't put in the matchup, or ""."""
+    """A sentence about the newest build folder in the matchup that has a whole plan.json and all its decks, or ""."""
     found = []
     for folder in path.glob("build-*"):
         with contextlib.suppress(SimError, OSError):  # it isn't finished, or can't be read
-            read_plan(folder)
-            found.append(((folder / "plan.json").stat().st_mtime, folder.name))
-    return (f"Finished decks are in the folder {max(found)[1]} in it: move that folder into the matchup folder to use "
-            "them. ") if found else ""
+            plan = read_plan(folder)
+            decks = plan["mine"] + plan["theirs"]
+            if decks and all(deck_path(folder, deck["file"]).is_file() for deck in decks):
+                found.append(((folder / "plan.json").stat().st_mtime, folder.name))
+    return (f"The folder {max(found)[1]} in it may have the finished decks of an earlier build: move it into the "
+            "matchup folder to use them. ") if found else ""
 
 
 def check_names(path):
@@ -322,7 +331,7 @@ def put_in_place(work, path, finished):
         names = [name for name in FILES if finished or name != "decks.md" and is_json(work / name)]
         decks = finished or is_json(work / "plan.json")
         if decks:
-            kept = f"The new decks are complete {folder}"
+            kept = f"The new decks are complete {folder} Move it into the matchup folder to use them."
         if decks or names:
             check_free(path)
         if decks:
@@ -332,14 +341,11 @@ def put_in_place(work, path, finished):
     except (SimError, OSError) as error:
         if not decks:
             return kept
-        problem = f"The new decks couldn't be put in {path.name}. {explain(error)}"
-        try:
-            check_free(path)
-        except HasDecks as left:  # the part of them that was put there
-            return f"{problem}\n{left}" if work.name in str(left) else f"{problem}\n{kept}\n{left}"
-        except SimError:
-            pass  # that's the problem itself
-        return f"{problem}\n{kept}"
+        problem = f"The new decks couldn't be put in {path.name}. {explain(error)}\n{kept}"
+        with contextlib.suppress(OSError):
+            if any((path / "decks").iterdir()) and not os.path.lexists(path / "plan.json"):
+                problem += f"\n{move_decks(path)}"  # a part of them is there
+        return problem
     try:
         for name in names:
             replace_file(path / name, (work / name).read_bytes())

@@ -408,8 +408,8 @@ class SaveSetupTest(MatchupsTest):
 class BuildTest(MatchupsTest):
     """Building decks into a matchup, with the engine's own build_decks and a stubbed network."""
     CACHE = '{"by_id": {}, "by_name": {}}'
-    NO_PLAN = ("Week 6 has deck files without a plan.json. To build there, remove its decks folder, or make a new "
-               "matchup.")
+    MOVE = "To build in Week 6, move its decks folder somewhere else, or make a new matchup."
+    NO_PLAN = f"Week 6 has a decks folder with files in it, but no plan.json. {MOVE}"
     BUILT = ["card_cache.json", "claude_reply.json", "decks.md", "decks/me1_WU-Flyers.dck", "decks/opp1_BR-Aggro.dck",
              "plan.json", "pools.json"]
 
@@ -463,10 +463,9 @@ class BuildTest(MatchupsTest):
         (self.path / name).write_text(text, encoding="utf-8")
 
     def no_plan(self, kept):
-        """NO_PLAN when this folder has finished decks."""
-        there, how = self.NO_PLAN.split(" To build")
-        return (f"{there} Finished decks are in the folder {kept.name} in it: move that folder into the matchup folder "
-                f"to use them. To build{how}")
+        """NO_PLAN when this folder seems to have finished decks."""
+        return self.NO_PLAN.replace(self.MOVE, f"The folder {kept.name} in it may have the finished decks of an earlier "
+                                               f"build: move it into the matchup folder to use them. {self.MOVE}")
 
     def check_kept(self, message, before):
         """The matchup is as it was, and the new decks are complete in the folder the message names."""
@@ -668,27 +667,70 @@ class BuildTest(MatchupsTest):
         self.assertNotEqual(self.files(kept)["plan.json"], b"{}")
 
     def test_decks_that_cannot_all_be_put_there_are_kept_and_the_message_says_how_to_go_on(self):
-        def open_unless_second(file, mode):
-            if Path(file) == self.path / "decks" / "opp1_BR-Aggro.dck":
-                raise OSError(28, "No space left on device", str(file))
-            return open(file, mode)
-        with mock.patch.object(matchups, "open", open_unless_second, create=True):
+        iterdir = Path.iterdir
+        for backwards in (False, True):  # the order the drive lists files in
+            with self.subTest(backwards=backwards):
+                self.again()
+                newer = self.path / "build-newer"  # of an earlier build: its decks aren't the new ones
+                sealed_sim.build_decks(self.mine, self.opp, newer)
+                self.at(newer / "plan.json", 2099, 1, 1)
+                made = []
+
+                def open_first(file, mode):
+                    if Path(file).parent == self.path / "decks":
+                        made.append(Path(file).name)
+                        if len(made) == 2:
+                            raise OSError(28, "No space left on device", str(file))
+                    return open(file, mode)
+                with mock.patch.object(matchups, "open", open_first, create=True), mock.patch.object(
+                        Path, "iterdir", lambda folder: iter(sorted(iterdir(folder), reverse=backwards))):
+                    error = self.build()
+                self.assertEqual([file.name for file in (self.path / "decks").iterdir()], made[:1])
+                self.assertEqual(made, sorted(made, reverse=backwards))
+                kept, = {*self.temporary()} - {newer}
+                self.assertEqual(error, f"The new decks couldn't be put in Week 6. Can't open {made[1]}: No space "
+                                        f"left on device.\nThe new decks are complete in the folder {kept.name} in "
+                                        f"Week 6. Move it into the matchup folder to use them.\n{self.MOVE}")
+                self.assertEqual(sorted(self.files(kept)), self.BUILT)
+                self.requests.clear()
+                self.assertEqual((self.build(), self.requests), (self.no_plan(newer), []))
+                (self.path / "decks").rename(self.dir / f"My decks {backwards}")
+                self.assertEqual(self.build(), "")
+
+    def test_half_a_plan_on_a_drive_without_hard_links_keeps_its_decks(self):
+        class HalfPlan(io.FileIO):
+            def write(new, data):
+                if Path(new.name) == self.path / "plan.json":
+                    super().write(data[:len(data) // 2])
+                    raise OSError(28, "No space left on device", new.name)
+                return super().write(data)
+        with mock.patch.object(os, "link", side_effect=OSError(22, "The request is not supported")), \
+                mock.patch.object(matchups, "open", lambda file, mode: HalfPlan(file, "x"), create=True):
             error = self.build()
         kept, = self.temporary()
-        self.assertEqual(error, "The new decks couldn't be put in Week 6. Can't open opp1_BR-Aggro.dck: No space "
-                                f"left on device.\n{self.no_plan(kept)}")
-        self.assertEqual(sorted(self.files(kept)), self.BUILT)
+        self.assertEqual(error, "The new decks couldn't be put in Week 6. Can't open plan.json: No space left on "
+                                f"device.\nThe new decks are complete in the folder {kept.name} in Week 6. Move it into "
+                                "the matchup folder to use them.")
+        files, whole = self.files(), self.files(kept)
+        self.assertEqual(sorted(whole), self.BUILT)
+        for deck in self.BUILT[3:5]:
+            self.assertEqual(files[deck], whole[deck])
+        self.assertTrue(whole["plan.json"].startswith(files["plan.json"]) and files["plan.json"] != whole["plan.json"])
         self.requests.clear()
-        self.assertEqual((self.build(), self.requests), (self.no_plan(kept), []))
-        shutil.rmtree(self.path / "decks")
-        self.assertEqual(self.build(), "")
+        self.assertIn("Week 6 already has deck files", self.build())
+        self.assertEqual((self.requests, self.files()), ([], files))
 
-    def test_deck_files_without_a_plan_name_the_newest_folder_with_finished_decks(self):
-        self.put("decks/me1_Old.dck")
-        old, new, half = (self.path / f"build-{name}" for name in ("old", "new", "half"))
-        for folder in (old, new, half):
+    def test_files_without_a_plan_name_the_newest_folder_that_has_all_its_decks(self):
+        self.put("decks/notes.txt", "mine")
+        old, new, half, lacking, empty = (self.path / f"build-{name}" for name in (
+            "old", "new", "half", "lacking", "empty"))
+        for folder in (old, new, half, lacking, empty):
             sealed_sim.build_decks(self.mine, self.opp, folder)
         (half / "plan.json").write_text('{"mine": [', encoding="utf-8")  # the app was closed while it was written
+        (lacking / "decks" / "opp1_BR-Aggro.dck").unlink()
+        (empty / "plan.json").write_text('{"mine": [], "theirs": []}', encoding="utf-8")
+        for folder in (half, lacking, empty):
+            self.at(folder / "plan.json", 2099, 1, 1)
         self.requests.clear()
 
         def locked(real):
@@ -706,7 +748,7 @@ class BuildTest(MatchupsTest):
         for folder in (old, new):
             (folder / "plan.json").unlink()
         self.assertEqual(self.build(), self.NO_PLAN)
-        self.assertEqual(self.requests, [])
+        self.assertEqual((self.requests, (self.path / "decks" / "notes.txt").read_text(encoding="utf-8")), ([], "mine"))
 
     def test_links_that_turn_up_while_the_decks_are_put_there_are_not_followed(self):
         outside = self.dir / "outside"
@@ -757,7 +799,14 @@ class BuildTest(MatchupsTest):
     def test_whatever_step_of_saving_a_build_fails_nothing_is_lost(self):
         engine, theirs = sealed_sim.build_decks, {"notes.txt": "mine", "old/notes.txt": "mine", "pools.json": "old"}
 
-        def build(kind, step, rest=False):
+        no_links = mock.patch.object(os, "link", side_effect=OSError(22, "The request is not supported"))
+        try:
+            os.link(self.mine, self.dir / "link")
+            drive_has_links = True
+        except OSError:
+            drive_has_links = False
+
+        def build(kind, step, rest=False, links=True):
             """Returns the error after the kind of build where this step of saving it fails, with rest every later one
             too. FAULTS.left is above 0 if it has fewer steps."""
             def build_then_count(*args):
@@ -768,27 +817,29 @@ class BuildTest(MatchupsTest):
                     FAULTS.start(step, rest)
             self.angels = 3 if kind == "wrong decks" else 2
             try:
-                with FAULTS.patched(), mock.patch.object(sealed_sim, "build_decks", build_then_count):
+                with FAULTS.patched(), mock.patch.object(sealed_sim, "build_decks", build_then_count), \
+                        contextlib.nullcontext() if links else no_links:
                     return self.build()
             finally:
                 FAULTS.thread, self.angels = None, 2
-        for kind, empty, rest in (  # empty: an empty decks folder is there. rest: every step after it fails too
-                ("built", False, False), ("built", True, True), ("only decks.md fails", False, False),
-                ("wrong decks", False, False)):
+        # empty: an empty decks folder is there. rest: every step after it fails too. links: the drive has hard links
+        for kind, empty, rest, links in (
+                ("built", False, False, True), ("built", True, True, True), ("only decks.md fails", False, False, False),
+                ("wrong decks", False, False, True)):
             self.again()
             build(kind, 1000)
             paid = {name: content for name, content in self.files().items()
                     if (name in ("card_cache.json", "claude_reply.json") if kind == "wrong decks" else
                         name == "plan.json" or name.startswith("decks/"))}
             for step in itertools.count(1):
-                with self.subTest(kind, empty=empty, rest=rest, step=step):
+                with self.subTest(kind, empty=empty, rest=rest, links=links, step=step):
                     self.again()
                     for name, text in theirs.items():
                         self.put(name, text)
                     if empty:
                         (self.path / "decks").mkdir()
                     before = self.files()
-                    error, after = build(kind, step, rest), self.files()
+                    error, after = build(kind, step, rest, links), self.files()
                     complete = paid.items() <= after.items()
                     self.assertEqual(before | {"pools.json": after["pools.json"]},
                                      {name: after.get(name) for name in before})
@@ -796,18 +847,24 @@ class BuildTest(MatchupsTest):
                     self.assertTrue((self.path / "decks").is_dir() or not empty)
                     self.assertEqual([name for name in FAULTS.removed if Path(name).parent in (
                         self.path, self.path / "decks") and not re.search(r"\.[0-9a-f]{32}$|[\\/]build-\w+$", name)], [])
-                    self.assertTrue(complete or "plan.json" not in after)
-                    self.assertFalse("plan.json" in after and "couldn't be put" in error)
+                    if "plan.json" in after and not (links and drive_has_links):  # then half of it can stay
+                        self.assertLessEqual(paid.items(), (after | {"plan.json": paid["plan.json"]}).items())
+                        self.assertTrue(paid["plan.json"].startswith(after["plan.json"]))
+                    elif "plan.json" in after:
+                        self.assertTrue(complete)
+                        self.assertNotIn("couldn't be put", error)
                     if not complete:
                         kept, = self.temporary()
                         self.assertLessEqual(paid.items(), self.files(kept).items())
                         self.assertIn(kept.name, error)
-                    if "plan.json" not in after:
-                        self.requests.clear()
-                        again = self.build()
-                        self.assertIn((again, again and self.requests), (("", ""), *(
-                            (self.no_plan(kept), []) for kept in self.temporary())))
-                        self.assertTrue(again in error or rest)  # it said so before, if it could look
+                    self.requests.clear()
+                    kept, again = self.temporary(), self.build()
+                    if "plan.json" in after:
+                        self.assertIn("already has deck files", again)
+                    elif again:
+                        self.assertEqual(again, self.no_plan(*kept))
+                        self.assertTrue(self.MOVE in error or rest)  # it said so before, if it could look
+                    self.assertTrue(not again or not self.requests)
                 if FAULTS.left > 0:
                     break
             self.assertGreater(step, 5)

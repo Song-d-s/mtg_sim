@@ -974,8 +974,8 @@ class EngineTest(ScreensTest):
         self.not_built()
         (self.path / "decks").mkdir()
         (self.path / "decks" / "me1_WU-Flyers.dck").write_text("old", encoding="utf-8")
-        self.assertIn("Week 6 has deck files without a plan.json. To build there, remove its decks folder, or make a "
-                      "new matchup.", self.build_again())
+        self.assertIn("Week 6 has a decks folder with files in it, but no plan.json. To build in Week 6, move its decks "
+                      "folder somewhere else, or make a new matchup.", self.build_again())
         self.assertEqual((self.requests, self.deck_files()), ([], {"me1_WU-Flyers.dck": "old"}))
 
     def test_decks_another_build_made_since_the_page_opened_stay_and_are_shown(self):
@@ -1010,7 +1010,8 @@ class EngineTest(ScreensTest):
                 shown = self.build_again()
                 kept, = self.path.glob("build-*")
                 self.assertIn("Week 6 got other deck files during the build, and those stay.\nThe new decks are "
-                              f"complete in the folder {kept.name} in Week 6.{problem * damaged}", shown)
+                              f"complete in the folder {kept.name} in Week 6. Move it into the matchup folder to use "
+                              f"them.{problem * damaged}", shown)
                 self.assertTrue(self.window.page.error.isVisible())
                 self.assertEqual("Me1 Other" in texts(self.window.page.view), not damaged)
                 self.assertEqual(self.deck_files(), before)
@@ -1022,7 +1023,7 @@ class EngineTest(ScreensTest):
         pool, file = self.mine.read_bytes(), self.path / "matchup.json"
         for link in (file.symlink_to, file.hardlink_to):
             with self.subTest(link.__name__):
-                file.unlink()
+                file.unlink(missing_ok=True)  # it's gone if the first link couldn't be made
                 try:
                     link(self.mine)
                 except OSError:
