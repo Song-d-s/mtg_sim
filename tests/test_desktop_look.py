@@ -1,0 +1,361 @@
+"""Tests for the desktop app's look. They run offscreen, on throwaway settings, and skip without PySide6."""
+import os
+import re
+import runpy
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+os.environ["QT_QPA_PLATFORM"] = "offscreen"  # before any Qt import: no test may open a real window
+
+try:
+    from PySide6.QtCore import QPoint, QSettings, Qt
+    from PySide6.QtGui import QAccessible, QColor, QFontDatabase, QFontInfo, QPalette, QTextDocument
+    from PySide6.QtWidgets import (QApplication, QComboBox, QDialogButtonBox, QLabel, QLineEdit, QPushButton,
+                                   QTabWidget, QVBoxLayout, QWidget)
+except ModuleNotFoundError as exc:
+    if exc.name != "PySide6":  # a broken install must fail, not skip
+        raise
+    raise unittest.SkipTest("PySide6 isn't installed")
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from desktop import look, window as desktop_window  # noqa: E402
+
+# The design's colors, written out again so that a changed color fails here.
+BACKGROUND, PANEL, FIELD, BUTTON = "#0d0b0a", "#18120f", "#120e0b", "#211914"
+TEXT, SECONDARY, GOLD, BRIGHT_GOLD, ON_GOLD = "#f4e6c8", "#bfa77a", "#c9a35f", "#dfbd79", "#0d0b0a"
+FOCUS, ERROR_ICON = "#f0c56e", "#ec9a80"
+MANA = {"W": "#f2e7b7", "U": "#9dc7da", "B": "#c2b5a4", "R": "#d08a6a", "G": "#9fc28b", "3": "#cbc4b6", "C": "#cbc4b6"}
+
+
+class FailingSettings(QSettings):
+    """A store that takes the values but reports that they couldn't be written."""
+
+    def status(self):
+        return QSettings.Status.AccessError
+
+
+def rgb(color):
+    return QColor(color).getRgb()[:3]
+
+
+def blend(color, alpha, behind):
+    return tuple(round(a * alpha + b * (1 - alpha)) for a, b in zip(rgb(color), behind))
+
+
+def flatten(color, behind):
+    """A color of the stylesheet as it looks on top of another one."""
+    parts = re.fullmatch(r"rgba\((\d+), (\d+), (\d+), (\d+)%\)", color)
+    if not parts:
+        return rgb(color)
+    *channels, percent = map(int, parts.groups())
+    return blend(QColor(*channels), percent / 100, behind)
+
+
+def contrast(one, other):
+    """The WCAG contrast ratio."""
+    def luminance(channels):
+        linear = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in (c / 255 for c in channels)]
+        return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+    dark, light = sorted((luminance(one), luminance(other)))
+    return (light + 0.05) / (dark + 0.05)
+
+
+def setUpModule():
+    global app  # Qt needs the one QApplication to stay alive
+    app = QApplication.instance() or QApplication([])
+    look.apply(app)
+
+
+class LookTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.settings_class = QSettings
+
+    def open_window(self):
+        window = desktop_window.MainWindow(
+            lambda: self.settings_class(str(self.dir / "settings.ini"), QSettings.Format.IniFormat))
+        self.addCleanup(window.close)
+        window.show()
+        app.processEvents()
+        return window
+
+    def open_dialog(self):
+        self.open_window().settings_action.trigger()
+        dialog = app.activeModalWidget()
+        self.addCleanup(dialog.close)
+        app.processEvents()
+        return dialog
+
+    def show_widgets(self, *widgets):
+        """Show the widgets in a plain window."""
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        for widget in widgets:
+            layout.addWidget(widget)
+        self.addCleanup(page.close)
+        page.show()
+        app.processEvents()
+        return page
+
+    def color_at(self, widget, x, y):
+        """The color on screen. Negative positions count from the widget's right and bottom edges."""
+        point = widget.mapTo(widget.window(), QPoint(x % widget.width(), y % widget.height()))
+        return widget.window().grab().toImage().pixelColor(point).getRgb()[:3]
+
+    def colors_in(self, widget):
+        image = widget.grab().toImage()
+        return {image.pixelColor(x, y).getRgb()[:3] for x in range(image.width()) for y in range(image.height())}
+
+    def assert_color(self, actual, expected, within=2):
+        expected = rgb(expected) if isinstance(expected, str) else expected
+        self.assertTrue(all(abs(a - b) <= within for a, b in zip(actual, expected)), f"{actual} is not {expected}")
+
+    def assert_line(self, actual, color, alpha, behind):
+        """A see-through border. Qt fills only half of the space under it, so the color is a little off."""
+        self.assert_color(actual, blend(color, alpha, rgb(behind)), within=8)
+
+    def button(self, dialog, which):
+        return dialog.findChild(QDialogButtonBox).button(which)
+
+    def test_python_m_desktop_applies_the_look(self):
+        settings = QSettings(str(self.dir / "settings.ini"), QSettings.Format.IniFormat)
+        fake_app = mock.Mock(**{"exec.return_value": 0})
+        with mock.patch("PySide6.QtWidgets.QApplication", return_value=fake_app), \
+                mock.patch("PySide6.QtCore.QSettings", return_value=settings), self.assertRaises(SystemExit):
+            runpy.run_module("desktop", run_name="__main__")
+        fake_app.setStyleSheet.assert_called_once_with(app.styleSheet())
+
+    # Fonts
+
+    def test_the_app_uses_the_stylesheet_and_the_bundled_fonts(self):
+        dialog = self.open_dialog()
+        self.assertTrue(app.styleSheet())
+        self.assertLessEqual({"Cinzel", "Cormorant Garamond"}, set(QFontDatabase.families()))
+        for widget in (*dialog.findChildren(QPushButton), *dialog.findChildren(look.Heading)):
+            self.assertEqual(QFontInfo(widget.font()).family(), "Cinzel")
+        for widget in (dialog.forge_jar, dialog.model, dialog.api_key):
+            self.assertEqual(widget.font().family(), "Segoe UI")  # asked for: it may not be installed
+        self.assertEqual([heading.text() for heading in dialog.findChildren(look.Heading)], ["Settings"])
+
+    def test_a_font_that_cannot_load_leaves_a_system_font(self):
+        self.addCleanup(look.apply, app)
+        broken = self.dir / "broken"
+        broken.mkdir()
+        for name in ("Cinzel.ttf", "CormorantGaramond.ttf"):
+            (broken / name).write_bytes(b"not a font")
+        for fonts in (broken, self.dir / "missing"):
+            with self.subTest(fonts.name), mock.patch.object(look, "FONTS", fonts):
+                QFontDatabase.removeAllApplicationFonts()
+                look.apply(app)
+                self.assertNotIn("Cinzel", QFontDatabase.families())
+                dialog = self.open_dialog()
+                self.assertTrue(dialog.parent().isVisible() and dialog.isVisible())
+                heading = dialog.findChild(look.Heading)
+                self.assertNotEqual(QFontInfo(heading.font()).family(), "Cinzel")
+                self.assertIn(rgb(TEXT), self.colors_in(heading))
+
+    def test_heading_digits_are_full_height_cormorant(self):
+        heading = look.Heading("Week 16: 4 decks")
+        document = QTextDocument()
+        document.setHtml(heading.text())
+        digits, block = "", document.begin()
+        pieces = block.begin()
+        while not pieces.atEnd():
+            piece = pieces.fragment()
+            if "Cormorant Garamond" in (piece.charFormat().fontFamilies() or []):
+                digits += piece.text()
+            pieces += 1
+        self.assertEqual(digits, "164")
+
+        def ink_height(text):
+            label = look.Heading(text)
+            self.show_widgets(label)
+            image = label.grab().toImage()
+            rows = [y for y in range(image.height())
+                    if any(image.pixelColor(x, y).lightness() > 120 for x in range(image.width()))]
+            return rows[-1] - rows[0] + 1
+        self.assertGreaterEqual(ink_height("1"), ink_height("H") * 0.8)  # its usual 1 is only as tall as an x
+
+    def test_heading_text_is_shown_as_plain_characters(self):
+        text = """Me1 <b>W&U</b> "Flyers' &amp; &#49; <img src='x'>"""
+        heading = look.Heading("Old")
+        heading.setText(text)
+        self.show_widgets(heading)
+        self.assertEqual(QAccessible.queryAccessibleInterface(heading).text(QAccessible.Text.Name), text)
+
+    # Colors
+
+    def test_every_text_is_readable_on_every_surface(self):
+        colors = look.COLORS
+        surfaces = {name: rgb(colors[name]) for name in ("background", "glow", "panel", "field", "button")}
+        surfaces |= {f"bar on {name}": flatten(colors["bar"], surfaces[name]) for name in ("background", "glow")}
+        pairs = {(text, name): (rgb(colors[text]), behind)
+                 for text in ("text", "secondary", "gold", "bright_gold") for name, behind in surfaces.items()}
+        for name in ("background", "glow", "panel", "field"):
+            selected = flatten(colors["selected"], surfaces[name])
+            error = flatten(colors["error_fill"], surfaces[name])
+            pairs["bright_gold", f"selected on {name}"] = rgb(colors["bright_gold"]), selected
+            pairs["text", f"error on {name}"] = rgb(colors["text"]), error
+            pairs["error_icon", f"error on {name}"] = rgb(colors["error_icon"]), error
+        pairs["on_gold", "gold"] = rgb(colors["on_gold"]), rgb(colors["gold"])
+        pairs |= {("mana_text", name): (rgb(colors["mana_text"]), rgb(color)) for name, color in look.MANA.items()}
+        for names, (text, behind) in pairs.items():
+            with self.subTest(names):
+                self.assertGreaterEqual(contrast(text, behind), 4.5)
+        self.assertEqual(app.palette().color(QPalette.ColorRole.PlaceholderText).getRgb()[:3], rgb(SECONDARY))
+
+    def test_the_windows_have_the_designs_colors(self):
+        window, dialog = self.open_window(), self.open_dialog()
+        panel = window.forge_jar.parentWidget()
+        ok, cancel = (self.button(dialog, which) for which in
+                      (QDialogButtonBox.StandardButton.Ok, QDialogButtonBox.StandardButton.Cancel))
+        for top in (window, dialog):
+            self.assert_color(self.color_at(top, -2, top.height() // 2), BACKGROUND)
+            glow = self.color_at(top, 10, top.height() // 4)
+            self.assertGreater(glow[0], rgb(BACKGROUND)[0] + 10)
+            self.assertGreater(glow[0], glow[2])  # gold, not gray
+        self.assert_color(self.color_at(panel, panel.width() // 2, 5), PANEL)
+        self.assert_line(self.color_at(panel, panel.width() // 2, 0), GOLD, 0.42, PANEL)
+        self.assertNotEqual(self.color_at(panel, 1, 1), self.color_at(panel, panel.width() // 2, 5))  # rounded
+        for field in (window.matchup_folder, dialog.matchup_folder, dialog.model):
+            self.assert_color(self.color_at(field, 20, 3), FIELD)
+            self.assert_line(self.color_at(field, 20, -1), GOLD, 0.24, FIELD)
+        for button in (cancel, dialog.forge_jar_browse):
+            self.assert_color(self.color_at(button, 12, 4), BUTTON)
+            self.assert_line(self.color_at(button, 12, 0), GOLD, 0.42, BUTTON)
+            self.assertIn(rgb(TEXT), self.colors_in(button))
+        self.assert_color(self.color_at(ok, 12, 4), GOLD)
+        self.assert_color(min(self.colors_in(ok)), ON_GOLD)
+        self.assertIn(rgb(SECONDARY), self.colors_in(dialog.api_key))
+        self.assertIn(rgb(TEXT), self.colors_in(dialog.model.lineEdit()))
+
+    def test_links_are_bright_gold(self):
+        link = QLabel('<a href="x">HHHH</a>')
+        self.show_widgets(link)
+        self.assertIn(rgb(BRIGHT_GOLD), self.colors_in(link))
+
+    def test_the_selected_tab_is_underlined_in_gold(self):
+        tabs = QTabWidget()
+        tabs.addTab(QWidget(), "Decks")
+        tabs.addTab(QWidget(), "Test")
+        page = self.show_widgets(tabs, QLineEdit())
+        page.findChildren(QLineEdit)[-1].setFocus()
+        bar = tabs.tabBar()
+        selected, other = (self.color_at(bar, bar.tabRect(i).center().x(), bar.tabRect(i).bottom() - 1) for i in (0, 1))
+        self.assert_color(selected, GOLD)
+        self.assert_color(other, BACKGROUND)
+        self.assertIn(rgb(BRIGHT_GOLD), self.colors_in(bar))
+
+    def test_the_selected_list_entry_is_bright_gold(self):
+        for editable in (True, False):
+            with self.subTest(editable=editable):
+                combo = QComboBox(editable=editable)
+                combo.addItems(["HHHH", "HHHH"])
+                self.show_widgets(combo)
+                combo.showPopup()
+                self.addCleanup(combo.hidePopup)
+                app.processEvents()
+                entries = combo.view().viewport()
+                selected, other = (combo.view().visualRect(combo.model().index(row, 0)) for row in (0, 1))
+                self.assert_color(self.color_at(entries, selected.right() - 5, selected.center().y()),
+                                  blend(GOLD, 0.18, rgb(FIELD)))
+                self.assert_color(self.color_at(entries, other.right() - 5, other.center().y()), FIELD)
+                self.assert_color(max(self.colors_in(entries)), TEXT)
+                self.assertTrue(any(max(abs(a - b) for a, b in zip(color, rgb(BRIGHT_GOLD))) <= 4
+                                    for color in self.colors_in(entries)))
+
+    def test_mana_symbols_are_lettered_circles(self):
+        for symbol, color in MANA.items():
+            with self.subTest(symbol):
+                label = look.mana_symbol(symbol)
+                self.show_widgets(label)
+                self.assertEqual((label.text(), label.width(), label.height()), (symbol, 20, 20))
+                self.assert_color(self.color_at(label, 10, 2), color)
+                self.assert_color(self.color_at(label, 0, 0), BACKGROUND)
+                self.assertLess(max(min(self.colors_in(label))), 40)
+
+    # Controls
+
+    def test_fields_and_buttons_are_36_pixels_tall(self):
+        window, dialog = self.open_window(), self.open_dialog()
+        controls = [window.forge_jar, window.matchup_folder, window.model, dialog.forge_jar, dialog.matchup_folder,
+                    dialog.model, *dialog.findChildren(QPushButton)]
+        self.assertEqual([control.height() for control in controls], [36] * 10)
+
+    def test_keyboard_focus_is_visible_on_every_control(self):
+        combo, main, tabs = QComboBox(), QPushButton("OK"), QTabWidget()
+        main.setProperty("look", "main")
+        tabs.addTab(QWidget(), "Decks")
+        bar = tabs.tabBar()
+        controls = {"field": QLineEdit(), "button": QPushButton("Cancel"), "main button": main,
+                    "editable list": QComboBox(editable=True), "list": combo, "tab": bar}
+        other = QLineEdit()
+        page = self.show_widgets(other, *(tabs if control is bar else control for control in controls.values()))
+        page.activateWindow()
+        for name, control in controls.items():
+            with self.subTest(name):
+                x = bar.tabRect(0).center().x() if control is bar else control.width() // 2
+                other.setFocus()
+                app.processEvents()
+                size = control.size()
+                self.assertNotEqual(self.color_at(control, x, 0), rgb(FOCUS))
+                control.setFocus()
+                app.processEvents()
+                self.assertEqual([self.color_at(control, x, y) for y in (0, 1)], [rgb(FOCUS)] * 2)
+                self.assertEqual(control.size(), size)
+        main.setFocus()
+        app.processEvents()
+        # The ring is close to the button's own gold, so there is also a dark line inside it.
+        self.assertIn(rgb(ON_GOLD), [self.color_at(main, 20, y) for y in range(10)])
+        for surface in ("background", "glow", "panel", "field", "button"):
+            self.assertGreaterEqual(contrast(rgb(FOCUS), rgb(look.COLORS[surface])), 3)
+
+    def test_disabled_controls_look_disabled(self):
+        main, other = QPushButton("HHHH"), QPushButton("HHHH")
+        main.setProperty("look", "main")
+        self.show_widgets(main, other)
+        for button in (main, other):
+            button.setEnabled(False)
+            self.assert_color(self.color_at(button, 12, 4), BUTTON)
+            self.assertIn(rgb(SECONDARY), self.colors_in(button))
+            self.assertNotIn(rgb(TEXT), self.colors_in(button))
+
+    def test_tab_moves_through_the_dialog_in_reading_order(self):
+        dialog = self.open_dialog()
+        expected = [dialog.forge_jar, dialog.forge_jar_browse, dialog.matchup_folder, dialog.matchup_folder_browse,
+                    dialog.model, *dialog.findChild(QDialogButtonBox).buttons()]
+        dialog.forge_jar.setFocus()
+        visited = []
+        for _ in expected:
+            visited.append(dialog.focusWidget())
+            dialog.focusNextChild()
+        self.assertEqual(visited, expected)
+
+    # Errors
+
+    def test_a_failed_save_shows_the_error_style(self):
+        self.settings_class = FailingSettings
+        dialog = self.open_dialog()
+        error = dialog.save_error
+        self.assertFalse(error.isVisible())
+        self.button(dialog, QDialogButtonBox.StandardButton.Ok).click()
+        app.processEvents()
+        self.assertTrue(error.isVisible())
+        self.assertEqual(error.textFormat(), Qt.TextFormat.PlainText)  # later messages quote names
+        self.assertTrue(dialog.rect().contains(error.geometry()))
+        self.assertEqual(error.size().expandedTo(error.sizeHint()), error.size())
+        fill = QColor(*blend("#873b2c", 0.28, rgb(BACKGROUND)))
+        self.assert_color(self.color_at(error, -10, 5), fill.name())
+        self.assert_line(self.color_at(error, -10, 0), "#d26a4b", 0.6, fill)
+        self.assertIn(rgb(ERROR_ICON), self.colors_in(error))
+        self.assertIn(rgb(TEXT), self.colors_in(error))
+
+
+if __name__ == "__main__":
+    unittest.main()
