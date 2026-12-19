@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDial
 
 import sealed_sim
 from desktop import look, matchups
-from desktop.matchup_page import MatchupPage, Task, add_row, has_key, heading, key_notice, run_build
+from desktop.matchup_page import MatchupPage, Task, add_row, has_key, heading, key_notice
 from sealed_sim import SimError
 
 
@@ -158,7 +158,7 @@ class MatchupDialog(FormDialog):
             if field.text():
                 read = self.reads[field] = Task()
                 read.finished.connect(self.show_pools)
-                read.start(matchups.count_cards, field.text())
+                read.start(matchups.count_cards, field.text(), self.path)
         if not any(field.text() for field in fields):
             self.show_pools()
         elif self.waiting:
@@ -219,7 +219,7 @@ class MatchupDialog(FormDialog):
                       "notes": self.notes.toPlainText()}
         try:
             if self.path:
-                sealed_sim.check_no_decks(self.path)  # they keep the pools and notes they were built with
+                matchups.check_free(self.path)  # they keep the pools and notes they were built with
             else:
                 path = matchups.new_path(self.folder, self.name.text())
                 path.mkdir()
@@ -399,7 +399,7 @@ class MainWindow(QMainWindow):
         self.building.step.connect(self.page.show_step)
         self.building.finished.connect(self.finish_build)
         model = self.new_settings().value("model", sealed_sim.DEFAULT_MODEL, str)
-        self.building.start(run_build, self.build, path, setup, model, self.building.step.emit)
+        self.building.start(matchups.build, self.build, path, setup, model, self.building.step.emit)
 
     def finish_build(self):
         error, self.building = self.building.error, None

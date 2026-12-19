@@ -63,9 +63,9 @@ uv run python -m desktop
 
 **File > Settings** has the Forge jar, the matchup folder (the parent folder that will hold one folder per matchup; pick one outside this repo) and the Claude model. They're kept for your user account, outside the repo (on Windows, in the registry under `HKEY_CURRENT_USER\Software\mtg_sim`). The API key comes from `ANTHROPIC_API_KEY`, so set that before you start the app. The app shows only whether it's set and never saves it.
 
-**New matchup** asks for a name, both pool files and optional notes for Claude. **Build decks** then makes the same Claude requests as the `build` command, billed to your API key. Keep the app open until it's done: closing it during a build loses the decks, and the request may still be billed. If a build fails, the matchup stays in the list, and you can build it again with the same or other pools. The app never replaces decks, also not ones the command line made; for new ones, make a new matchup.
+**New matchup** asks for a name, both pool files and optional notes for Claude. **Build decks** then makes the same Claude requests as the `build` command, billed to your API key. Keep the app open until it's done: closing it during a build loses the decks, and the request may still be billed. If a build fails, the matchup stays in the list, and you can build it again with the same or other pools. The app never replaces decks that are there, not even ones the command line made; for new ones, make a new matchup. If other decks turn up in the matchup during a build, they stay, and the new ones are kept in a folder in it that the message names.
 
-A matchup is a folder in the matchup folder, named after it, with the same files as `--out`. So you can edit its `decks/*.dck` by hand, and test it with `sim` (its results then show in the app's list). After you edit a deck, its old win rate no longer shows until the next `sim`:
+A matchup is a folder in the matchup folder, named after it, with the same files as `--out`. So you can edit its `decks/*.dck` by hand, and test it with `sim` (its results then show in the app's list). If a deck's file is newer than the results, for example because you edited it, its old win rate is hidden until the next `sim`:
 
 ```
 python sealed_sim.py sim --out "<matchup folder>/Week 6" --forge <path to Forge jar> --games 1000

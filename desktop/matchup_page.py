@@ -54,12 +54,6 @@ class Task(QObject):
         self.finished.emit()
 
 
-def run_build(build, path, setup, model, progress):
-    """The build thread's work. The app never replaces decks and never writes through a link out of the matchup."""
-    matchups.check_links(path)
-    build(setup["my_pool"], setup["opponent_pool"], path, model, setup["notes"], progress, replace=False)
-
-
 def add_row(form, title, field, line=None):
     """Add a field with its label above it. line is the layout the field is in, if it shares its line.
     Returns the row's layout, for anything below the field."""

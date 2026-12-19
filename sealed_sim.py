@@ -520,23 +520,14 @@ def finish_decks(result, my_pool, opp_pool, out_dir):
     return True
 
 
-def check_no_decks(out_dir, so="nothing was built. Make a new matchup for new decks"):
-    """SimError if out_dir has any decks. A save that was cut off halfway leaves deck files without a plan.json."""
-    if (out_dir / "plan.json").exists() or any((out_dir / "decks").glob("*.dck")):
-        raise SimError(f"{out_dir.name} already has deck files, so {so}.")
-
-
-def build_decks(mine, opp, out_dir, model=DEFAULT_MODEL, notes="", progress=no_progress, replace=True):
+def build_decks(mine, opp, out_dir, model=DEFAULT_MODEL, notes="", progress=no_progress):
     """Have Claude build the decks for two pool files and write them to out_dir. For build and the desktop app.
 
     progress(step, counts) is called at each step: "pools" once both are read (counts is then how many cards each
     file lists, else None), "cards" once the card text is there, "building" before each request to Claude, and
     "checked" once every deck fits its pool. Decks that still don't after two fixes raise a SimError with problems.
-    replace=False never touches decks that are in out_dir: they are a SimError, before anything is fetched if possible.
     """
     out_dir = Path(out_dir)
-    if not replace:
-        check_no_decks(out_dir)
     my_pool, opp_pool = prepare_pools(mine, opp, out_dir, progress)
     prompt = build_user_prompt(my_pool, opp_pool, notes)
     api_key = os.environ.get("ANTHROPIC_API_KEY")
@@ -568,8 +559,6 @@ def build_decks(mine, opp, out_dir, model=DEFAULT_MODEL, notes="", progress=no_p
         ]
     progress("checked", None)
     print("\nAnalysis:\n" + result.get("analysis", ""))
-    if not replace:
-        check_no_decks(out_dir, "the new decks weren't saved. Claude's reply is still in claude_reply.json")
     finish_decks(result, my_pool, opp_pool, out_dir)
 
 

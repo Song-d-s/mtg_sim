@@ -1,7 +1,9 @@
 """Tests for the desktop app's matchup folders. They run on plain Python, in throwaway folders."""
+import contextlib
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -22,14 +24,18 @@ CARDS = {"Serra Angel": ("Creature — Angel", "{3}{W}{W}", 5), "Healer's Hawk":
          "Shatterskull Smashing": ("Sorcery // Land", "{X}{R}{R}", 2)}
 
 
-def make_link(path, target):
+def make_link(path, target, hard=False):
     """A link to a file or folder. To a folder on Windows it's a junction, which needs no special rights."""
     try:
-        if os.name == "nt" and target.is_dir():
+        if hard:
+            os.link(target, path)
+        elif os.name == "nt" and target.is_dir():
             import _winapi
             _winapi.CreateJunction(str(target), str(path))
         else:
             path.symlink_to(target)
+    except FileExistsError:
+        raise  # the test's own mistake
     except OSError:
         raise unittest.SkipTest("This user can't make links")
 
@@ -147,10 +153,24 @@ class ListTest(MatchupsTest):
     def test_without_a_usable_log_the_latest_of_several_pairs_is_not_guessed(self):
         path = self.add_results(self.built(), {(0, 0): decided(9, 1), (0, 1): decided(8, 2)})
         self.assertEqual(self.row(), ("Tested", None, ""))
-        (path / "logs" / "m1_o2_b001.log").write_text("log", encoding="utf-8")  # newer than the results
+        (path / "logs" / "m1_o2_b001.log").write_text("log", encoding="utf-8")
+        self.at(path / "logs" / "m1_o2_b001.log", 2026, 12, 3)  # newer than the results
         self.assertEqual(self.row(), ("Tested", None, ""))
         self.add_results(path, {(0, 1): decided(8, 2)})
         self.assertEqual(self.row(), ("Tested", 0.8, "Me1 WU Flyers against Opp2 BG Value"))  # the only one
+
+    def test_two_pairs_with_the_same_newest_log_time_are_not_guessed_either(self):
+        stats = {(0, 0): decided(9, 1), (0, 1): decided(8, 2), (1, 0): decided(7, 3)}
+        path = self.add_results(self.built(), stats, [
+            ("m1_o1_b001.log", 9), ("m1_o2_b001.log", 9), ("m1_o2_b002.log", 9), ("m2_o1_b001.log", 8)])
+        glob = Path.glob
+        for backwards in (False, True):  # the order a folder lists its files in
+            with self.subTest(backwards=backwards), mock.patch.object(
+                    Path, "glob", lambda folder, pattern: sorted(glob(folder, pattern), reverse=backwards)):
+                self.assertEqual(self.row(), ("Tested", None, ""))
+                self.at(path / "logs" / "m1_o2_b002.log", 2026, 12, 1, 10)
+                self.assertEqual(self.row(), ("Tested", 0.8, "Me1 WU Flyers against Opp2 BG Value"))
+                self.at(path / "logs" / "m1_o2_b002.log", 2026, 12, 1, 9)
 
     def test_a_pair_counts_only_while_both_its_decks_are_as_tested(self):
         stats = {(0, 0): decided(9, 1), (1, 0): decided(7, 3), (1, 1): decided(6, 4)}
@@ -298,48 +318,324 @@ class SetupTest(MatchupsTest):
                 self.assertEqual(matchups.read_setup(path), dict(empty, my_pool="a", opponent_pool="b"))
 
 
-class LinkTest(MatchupsTest):
-    def refused(self, act, *args, **kwargs):
-        with self.assertRaises(SimError) as cm:
-            act(*args, **kwargs)
-        return str(cm.exception)
+class SaveSetupTest(MatchupsTest):
+    """matchup.json gets a new file each time, so what it was linked to keeps its content."""
 
-    def test_a_link_out_of_the_matchup_is_refused_and_nothing_is_written(self):
-        outside = self.dir / "outside"
-        outside.mkdir()
-        for name in ("matchup.json", "card_cache.json", "pools.json", "claude_reply.json", "decks.md", "plan.json",
-                     "decks", "decks/me1_A.dck"):
-            for there in (True, False):  # a link to something that isn't there would create it
-                with self.subTest(name, there=there):
-                    path = self.matchup(f"{Path(name).name} {there}")
-                    target = outside / f"{there} {Path(name).name}"
-                    target.mkdir() if name == "decks" else target.write_text("{}", encoding="utf-8")
-                    (path / name).parent.mkdir(exist_ok=True)
-                    make_link(path / name, target)
-                    if not there:
-                        target.rmdir() if name == "decks" else target.unlink()
-                    message = self.refused(matchups.check_links, path)
-                    self.assertIn(f"{Path(name).name} is a link", message)
-                    self.assertEqual(self.refused(matchups.save_setup, path, my_pool="a"), message)
-                    self.assertEqual(target.exists(), there)
-                    if there:
-                        self.assertEqual(list(target.iterdir()) if name == "decks" else target.read_text("utf-8"),
-                                         [] if name == "decks" else "{}")
-                    if name != "matchup.json":
-                        self.assertFalse((path / "matchup.json").exists())
+    def test_a_linked_matchup_json_is_replaced_and_the_other_file_stays(self):
+        for name, hard in (("symlink", False), ("hard link", True)):
+            for inside in (False, True):
+                with self.subTest(name, inside=inside):
+                    path = self.matchup(f"{name} {inside}")
+                    other = (path if inside else self.dir) / f"{name}.json"
+                    other.write_text('{"games": 500}', encoding="utf-8")
+                    make_link(path / "matchup.json", other, hard)
+                    matchups.save_setup(path, my_pool="a", opponent_pool="b", notes="")
+                    self.assertEqual(other.read_text(encoding="utf-8"), '{"games": 500}')
+                    self.assertFalse((path / "matchup.json").is_symlink())
+                    self.assertEqual(json.loads((path / "matchup.json").read_text(encoding="utf-8")),
+                                     {"games": 500, "my_pool": "a", "opponent_pool": "b", "notes": ""})
+
+    def test_a_save_that_fails_keeps_the_old_file_and_leaves_no_other(self):
+        path = self.matchup("Week 6", matchup={"notes": "Old"})
+        with mock.patch("os.replace", side_effect=PermissionError(13, "Permission denied", "matchup.json")), \
+                self.assertRaises(PermissionError):
+            matchups.save_setup(path, notes="New")
+        self.assertEqual([file.name for file in path.iterdir()], ["matchup.json"])
+        self.assertEqual(matchups.read_setup(path)["notes"], "Old")
 
     def test_the_matchup_folder_itself_may_be_a_link(self):
-        self.built("Real")
+        self.matchup("Real")
         make_link(self.dir / "Week 6", self.dir / "Real")
-        matchups.check_links(self.dir / "Week 6")
         matchups.save_setup(self.dir / "Week 6", my_pool="a", opponent_pool="b", notes="")
         self.assertEqual(matchups.read_setup(self.dir / "Real")["my_pool"], "a")
 
-    def test_a_link_that_stays_in_the_matchup_is_fine(self):
-        path = self.matchup("Week 6", real={})
-        make_link(path / "matchup.json", path / "real.json")
-        matchups.save_setup(path, my_pool="a", opponent_pool="b", notes="")
-        self.assertIn('"a"', (path / "real.json").read_text(encoding="utf-8"))
+
+class BuildTest(MatchupsTest):
+    """Building decks into a matchup, with the engine's own build_decks and a stubbed network."""
+    CACHE = '{"by_id": {}, "by_name": {}}'
+    BUILT = ["card_cache.json", "claude_reply.json", "decks.md", "decks/me1_WU-Flyers.dck", "decks/opp1_BR-Aggro.dck",
+             "plan.json", "pools.json"]
+
+    def setUp(self):
+        super().setUp()
+        self.requests, self.during = [], lambda: None  # what else happens while Claude works
+        self.angels = 2
+        for p in (mock.patch.object(sealed_sim, "http_json", self.http_json),
+                  mock.patch.object(sealed_sim, "time", mock.Mock()),  # its sleeps
+                  mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-ant-dummy"}),
+                  mock.patch.object(sys, "stdout", io.StringIO())):
+            p.start()
+            self.addCleanup(p.stop)
+        self.mine, self.opp = self.dir / "mine.csv", self.dir / "opp.txt"
+        self.mine.write_text("Quantity,Name\n2,Serra Angel\n", encoding="utf-8")
+        self.opp.write_text("1 Shock\n", encoding="utf-8")
+        self.path = self.matchup("Week 6", matchup={"notes": ""})
+
+    def http_json(self, url, payload=None, headers=None, timeout=60):
+        self.requests.append("cards" if url == sealed_sim.SCRYFALL_COLLECTION else "decks")
+        if url == sealed_sim.SCRYFALL_COLLECTION:
+            return {"data": [{"id": name, "name": name, "type_line": "Creature", "cmc": 1, "mana_cost": "{W}"}
+                             for name in ("Serra Angel", "Shock")]}
+        self.during()
+        deck = {"name": "WU Flyers", "colors": "WU", "plan": "Fly.", "likelihood": 1,
+                "main": [{"count": self.angels, "name": "Serra Angel"}, {"count": 38, "name": "Plains"}]}
+        other = deck | {"name": "BR Aggro", "main": [{"count": 40, "name": "Swamp"}]}
+        return {"content": [{"type": "tool_use", "id": "1", "name": "submit_decks",
+                             "input": {"analysis": "Fly.", "my_decks": [deck], "opponent_decks": [other]}}]}
+
+    def build(self, path=None, mine=None):
+        """Returns the error's message, or ""."""
+        setup = {"my_pool": str(mine or self.mine), "opponent_pool": str(self.opp), "notes": ""}
+        try:
+            matchups.build(sealed_sim.build_decks, path or self.path, setup, "some-model", lambda *step: None)
+        except (SimError, OSError) as error:
+            return matchups.explain(error)
+        return ""
+
+    def files(self, path=None):
+        """{name: content} of everything in a matchup, without the folders of builds."""
+        path = path or self.path
+        return {name: file.is_file() and file.read_bytes() for file in path.rglob("*")
+                if not (name := file.relative_to(path).as_posix()).startswith("build-") and name != "decks"}
+
+    def temporary(self):
+        return list(self.path.glob("build-*"))
+
+    def put(self, name, text="other"):
+        (self.path / name).parent.mkdir(exist_ok=True)
+        (self.path / name).write_text(text, encoding="utf-8")
+
+    def check_kept(self, message, before, *more):
+        """The matchup is as it was, and the new decks are complete in the folder the message names."""
+        self.assertEqual(self.files(), before)
+        kept, = self.temporary()
+        self.assertIn(kept.name, message)
+        self.assertEqual(sorted(self.files(kept)), sorted([*self.BUILT, *more]))
+        kept.rename(self.dir / "Kept")
+        self.assertEqual(self.listed()["Kept"].status, "Decks built")
+        self.assertEqual(matchups.read_plan(self.dir / "Kept")["mine"][0]["label"], "Me1 WU Flyers")
+
+    def again(self):
+        """A fresh matchup for the next subtest."""
+        for old in (self.dir / "Week 6", self.dir / "Kept"):
+            if old.exists():
+                old.rename(Path(tempfile.mkdtemp(dir=self.dir)) / "Old")
+        self.requests.clear()
+        self.during = lambda: None
+        self.path = self.matchup("Week 6", matchup={"notes": ""})
+
+    def test_a_build_leaves_what_the_command_line_leaves(self):
+        with mock.patch.object(sys, "argv", ["sealed_sim.py", "build", "--mine", str(self.mine), "--opp",
+                                             str(self.opp), "--out", str(self.dir / "run"), "--model", "some-model"]):
+            sealed_sim.main()
+        self.assertEqual(self.requests, ["cards", "decks"])
+        for empty in (False, True):  # an empty decks folder may be there
+            with self.subTest(empty=empty):
+                self.again()
+                if empty:
+                    (self.path / "decks").mkdir()
+                self.assertEqual(self.build(), "")
+                self.assertEqual(self.requests, ["cards", "decks"])
+                files = self.files()
+                self.assertEqual(json.loads(files.pop("matchup.json")), {"notes": ""})
+                self.assertEqual(sorted(files), self.BUILT)
+                self.assertEqual(files, self.files(self.dir / "run"))
+                self.assertEqual(self.temporary(), [])
+
+    def test_decks_that_are_there_or_may_be_there_stop_the_build_before_anything_is_fetched(self):
+        outside = self.dir / "outside"
+        outside.mkdir()
+
+        def unreadable(real):
+            def listing(folder=".", *args):
+                if Path(folder).name == "decks":
+                    raise PermissionError(13, "Permission denied", str(folder))
+                return real(folder, *args)
+            return listing
+        cases = {"plan": (lambda: self.put("plan.json"), "Week 6 already has deck files"),
+                 "deck": (lambda: self.put("decks/me1_Old.dck"), "Week 6 already has deck files"),
+                 "any file": (lambda: self.put("decks/notes.txt"), "Week 6 already has deck files"),
+                 "link": (lambda: make_link(self.path / "decks", outside), "The decks folder in Week 6 is a link"),
+                 "dead plan link": (lambda: (self.path / "plan.json").symlink_to(self.dir / "gone"),
+                                    "Week 6 already has deck files"),
+                 "a file": (lambda: self.put("decks"), "Can't open decks: "),
+                 "unreadable": (lambda: self.put("decks/me1_Old.dck"), "Can't open decks: Permission denied.")}
+        for name, (prepare, message) in cases.items():
+            with self.subTest(name):
+                self.again()
+                try:
+                    prepare()
+                except OSError:
+                    self.skipTest("This user can't make links")
+                before = self.files()
+                with contextlib.ExitStack() as stack:
+                    if name == "unreadable":
+                        for call in ("listdir", "scandir"):
+                            stack.enter_context(mock.patch.object(os, call, unreadable(getattr(os, call))))
+                    error = self.build()
+                    with self.assertRaises(SimError) as cm:  # what the dialog checks before it saves
+                        matchups.check_free(self.path)
+                self.assertTrue(error.startswith(message), error)
+                self.assertEqual(str(cm.exception), error)
+                self.assertEqual((self.requests, self.files(), self.temporary()), ([], before, []))
+        self.assertEqual((list(outside.iterdir()), (self.dir / "gone").exists()), ([], False))
+
+    def test_decks_that_turn_up_during_the_request_stay_and_the_new_ones_are_kept(self):
+        outside = self.dir / "outside"
+        outside.mkdir()
+
+        def other_build():
+            for name in self.BUILT:
+                self.put(name)
+        for name, happens in {"plan": lambda: self.put("plan.json"),
+                              "same deck": lambda: self.put("decks/me1_WU-Flyers.dck"),
+                              "other deck": lambda: self.put("decks/me1_Other.dck"), "a build": other_build,
+                              "link": lambda: make_link(self.path / "decks", outside),
+                              "dead plan link": lambda: make_link(self.path / "plan.json", self.dir / "gone")}.items():
+            with self.subTest(name):
+                self.again()
+                for file in ("pools.json", "claude_reply.json", "decks.md"):  # of an earlier build that failed
+                    self.put(file, "old")
+                before = {}
+
+                def during():
+                    happens()
+                    before.update(self.files())
+                self.during = during
+                error = self.build()
+                self.assertTrue(error.startswith("Week 6 got other deck files during the build"), error)
+                self.check_kept(error, before)
+        self.assertEqual((list(outside.iterdir()), (self.dir / "gone").exists()), ([], False))
+
+    def test_decks_that_turn_up_right_before_the_new_ones_are_made_stay(self):
+        def open_after(happens, name):
+            def wrapper(file, mode="r", *args, **kwargs):
+                if "x" in mode and Path(file).name == name:
+                    happens()
+                return open(file, mode, *args, **kwargs)
+            return wrapper
+
+        def other_build():  # also over files that were just put there
+            for file in ("decks/me1_WU-Flyers.dck", "decks.md", "plan.json"):
+                self.put(file)
+        for name, happens, theirs in (
+                ("me1_WU-Flyers.dck", lambda: self.put("decks/me1_WU-Flyers.dck"), ["decks/me1_WU-Flyers.dck"]),
+                ("plan.json", lambda: self.put("plan.json"), ["plan.json"]),
+                ("plan.json", other_build, ["plan.json", "decks/me1_WU-Flyers.dck", "decks.md"])):
+            with self.subTest(name, theirs=theirs):
+                self.again()
+                for file in ("pools.json", "claude_reply.json", "decks.md"):
+                    self.put(file, "old")
+                before = self.files()
+                with mock.patch.object(matchups, "open", open_after(happens, name), create=True):
+                    error = self.build()
+                self.assertTrue(error.startswith("Week 6 got other deck files during the build"), error)
+                # The old decks.md can't go back when another build wrote one, so it stays with the new decks.
+                self.check_kept(error, before | {file: b"other" for file in theirs},
+                                *("old-decks.md" for file in theirs if file == "decks.md"))
+
+    def test_a_build_that_cannot_be_put_in_place_is_taken_back_and_kept(self):
+        replace = os.replace
+        for locked in ("card_cache.json", "pools.json", "decks.md"):
+            with self.subTest(locked):
+                self.again()
+                self.put("card_cache.json", self.CACHE)
+                self.put("pools.json", "old")
+                before = self.files()
+
+                def replace_unless_locked(source, target):
+                    if Path(target) == self.path / locked:
+                        raise PermissionError(13, "Permission denied", str(target))
+                    return replace(source, target)
+                with mock.patch.object(os, "replace", replace_unless_locked):
+                    error = self.build()
+                self.assertIn(f"Can't open {locked}: Permission denied.", error)
+                self.assertFalse((self.path / "decks").exists())
+                self.check_kept(error, before)
+
+    def test_linked_files_outside_the_matchup_never_change(self):
+        for name in ("card_cache.json", "pools.json", "claude_reply.json", "decks.md"):
+            for hard in (False, True):
+                for during in (False, True):  # whether the link is there before the build or made while Claude works
+                    with self.subTest(name, hard=hard, during=during):
+                        self.again()
+                        other = self.dir / f"{hard} {during} {name}"
+                        other.write_text(self.CACHE, encoding="utf-8")
+                        if during:
+                            self.during = lambda: make_link(self.path / name, other, hard)
+                        else:
+                            make_link(self.path / name, other, hard)
+                        self.assertEqual(self.build(), "")
+                        self.assertEqual(other.read_text(encoding="utf-8"), self.CACHE)
+                        self.assertFalse((self.path / name).is_symlink())
+                        self.assertEqual(sorted(self.files()), sorted([*self.BUILT, "matchup.json"]))
+
+    def test_a_failed_build_keeps_the_cards_and_claudes_reply_for_the_next_one(self):
+        self.angels = 3
+        self.assertIn('• My deck \'WU Flyers\': 3x "Serra Angel" but the pool only has 2', self.build())
+        self.assertEqual(self.requests, ["cards", "decks", "decks", "decks"])
+        files = self.files()
+        self.assertEqual(sorted(files), ["card_cache.json", "claude_reply.json", "matchup.json", "pools.json"])
+        self.assertIn(b'"count": 3,', files["claude_reply.json"])
+        self.assertEqual(self.temporary(), [])
+        self.requests.clear()
+        self.angels = 2
+        self.assertEqual(self.build(), "")
+        self.assertEqual(self.requests, ["decks"])  # the cards weren't fetched again
+        self.assertNotIn(b'"count": 3,', self.files()["claude_reply.json"])
+
+    def test_a_failed_build_does_not_touch_decks_that_turned_up(self):
+        self.angels = 3
+        self.put("pools.json", "old")
+        self.during = lambda: self.put("plan.json")
+        error = self.build()
+        self.assertIn("the pool only has 2", error)
+        self.assertEqual({name: self.files()[name] for name in ("pools.json", "plan.json")},
+                         {"pools.json": b"old", "plan.json": b"other"})
+        kept, = self.temporary()
+        self.assertIn(kept.name, error)
+        self.assertTrue((kept / "claude_reply.json").exists())
+
+    def test_a_matchup_whose_build_was_stopped_halfway_can_still_be_built(self):
+        # What a closed app or a power cut leaves: the matchup as it is while Claude works.
+        self.during = lambda: shutil.copytree(self.path, self.dir / "Stopped")
+        self.assertEqual(self.build(), "")
+        self.during = lambda: None
+        self.assertEqual(self.listed()["Stopped"].status, "Decks not built")
+        self.assertEqual(self.build(self.dir / "Stopped"), "")
+        self.assertEqual(self.listed()["Stopped"].status, "Decks built")
+
+    def test_a_matchup_whose_folder_was_removed_is_made_again(self):
+        self.assertEqual(self.build(self.dir / "Gone"), "")
+        self.assertEqual(self.listed()["Gone"].status, "Decks built")
+
+    def test_a_temporary_folder_that_cannot_be_removed_is_no_error(self):
+        def during():
+            file = open(self.temporary()[0] / "pools.json", "rb")  # on Windows this keeps it from being removed
+            self.addCleanup(file.close)
+        self.during = during
+        self.assertEqual(self.build(), "")
+        self.assertEqual(sorted(self.files()), sorted([*self.BUILT, "matchup.json"]))
+
+    def test_a_pool_that_is_a_file_the_app_writes_is_refused(self):
+        pool = b"Quantity,Name\n2,Serra Angel\n"
+        for name in ("matchup.json", "card_cache.json", "pools.json", "claude_reply.json", "decks.md"):
+            for link in ("symlink", "hard link", "the file itself"):
+                with self.subTest(name, link=link):
+                    self.again()
+                    (self.path / name).unlink(missing_ok=True)
+                    mine = self.path / (name if link == "the file itself" else "mine.csv")
+                    mine.write_bytes(pool)
+                    if link != "the file itself":
+                        make_link(self.path / name, mine, hard=link == "hard link")
+                    before = self.files()
+                    error = self.build(mine=mine)
+                    self.assertTrue(error.startswith(f"{mine.name} can't be a pool"), error)
+                    with self.assertRaises(SimError) as cm:
+                        matchups.count_cards(mine, self.path)
+                    self.assertEqual(str(cm.exception), error)
+                    self.assertEqual((self.requests, self.files(), self.temporary()), ([], before, []))
+        self.assertEqual(matchups.count_cards(self.mine, self.path), 2)
 
 
 class CountCardsTest(MatchupsTest):

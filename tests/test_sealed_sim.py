@@ -808,44 +808,12 @@ class BuildCommandTest(TempDirTest):
         self.check_requests()
         self.assertNotIn("old", self.files().values())
 
-    def test_without_replace_decks_that_are_there_stop_the_build_before_anything_is_fetched(self):
-        for name in ("plan.json", "decks/me1_Old.dck"):  # decks without a plan: their save was cut off halfway
-            with self.subTest(name):
-                self.old_decks(name)
-                steps, error = self.build_decks(replace=False)
-                self.assertEqual(str(error), "run already has deck files, so nothing was built. Make a new matchup for "
-                                             "new decks.")
-                self.assertEqual((steps, self.calls, self.files()), ([], [], {name: "old"}))
-                (self.run_dir / name).unlink()
-        self.replies = [self.result()]
-        self.assertIsNone(self.build_decks(replace=False)[1])
-        self.assertIn("plan.json", self.files())
-
-    def test_without_replace_decks_that_turn_up_during_the_request_stay(self):
-        for name in ("plan.json", "decks/me1_Stompy.dck"):
-            with self.subTest(name):
-                self.replies = [self.result()]
-
-                def http_json(url, *args, **kwargs):
-                    if url == sealed_sim.ANTHROPIC_URL:
-                        self.old_decks(name)
-                    return self.fake_http_json(url, *args, **kwargs)
-                with mock.patch.object(sealed_sim, "http_json", http_json):
-                    error = self.build_decks(replace=False)[1]
-                self.assertEqual(str(error), "run already has deck files, so the new decks weren't saved. Claude's "
-                                             "reply is still in claude_reply.json.")
-                files = self.files()
-                self.assertEqual(json.loads(files["claude_reply.json"]), self.result())
-                self.assertEqual({file: text for file, text in files.items() if "deck" in file or "plan" in file},
-                                 {name: "old"})
-                (self.run_dir / name).unlink()
-
-    def build_decks(self, **options):
+    def build_decks(self):
         """The same build through the function the desktop app calls. Returns (progress steps, SimError or None)."""
         steps, error = [], None
         try:
             sealed_sim.build_decks(self.mine, self.opp, self.run_dir, "some-model", "They like red.",
-                                   progress=lambda *step: steps.append((*step, len(self.calls))), **options)
+                                   progress=lambda *step: steps.append((*step, len(self.calls))))
         except sealed_sim.SimError as err:
             error = err
         return steps, error

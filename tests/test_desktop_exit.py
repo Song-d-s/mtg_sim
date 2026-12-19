@@ -19,7 +19,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from desktop import look
 from desktop.window import MainWindow
 
-def build(mine, opp, out_dir, model, notes, progress, replace):
+def build(mine, opp, out_dir, model, notes, progress):
     while True:
         progress("building", None)
         time.sleep(float(sys.argv[2]))
