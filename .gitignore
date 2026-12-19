@@ -44,6 +44,9 @@ AGENTS.md
 # Python bytecode
 __pycache__/
 
+# The desktop app's uv environment
+.venv/
+
 # Logs and temporary files
 *.log
 logs/
