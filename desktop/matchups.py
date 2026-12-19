@@ -5,7 +5,6 @@ Anything in a folder may be missing, damaged or edited by hand.
 """
 import contextlib
 import csv
-import functools
 import json
 import ntpath
 import os
@@ -21,7 +20,8 @@ import sealed_sim
 from sealed_sim import SimError
 
 SETUP = {"my_pool": "", "opponent_pool": "", "notes": ""}  # matchup.json's keys; it may hold others
-REUSED = ("card_cache.json", "pools.json", "claude_reply.json")  # worth keeping from a build that failed
+# A build's files besides plan.json and the decks. A later build replaces them.
+FILES = ("card_cache.json", "pools.json", "claude_reply.json", "decks.md")
 LOG_RE = re.compile(r"m(\d+)_o(\d+)_b\d+\.log")  # a batch log of sim, not of a test game or of goldfish
 
 
@@ -162,23 +162,24 @@ def new_path(folder, name):
     return path
 
 
+def read_own(file):
+    """The JSON object in a matchup's file. {} if it's missing, damaged or a link, whose content isn't the matchup's."""
+    try:
+        return {} if file.is_symlink() else dict(read_json(file))
+    except Exception:
+        return {}
+
+
 def read_setup(path):
     """matchup.json's pool files and notes, "" where it has none."""
-    try:
-        saved = read_json(path / "matchup.json")
-        return {key: str(saved.get(key) or "") for key in SETUP}
-    except Exception:  # missing or damaged
-        return dict(SETUP)
+    saved = read_own(path / "matchup.json")
+    return {key: str(saved.get(key) or "") for key in SETUP}
 
 
 def save_setup(path, **setup):
     """Save the pool files and notes in matchup.json. Keys this version doesn't know stay."""
     file = path / "matchup.json"
-    try:
-        saved = dict(read_json(file))
-    except Exception:  # missing or damaged
-        saved = {}
-    replace_file(file, json.dumps(saved | setup, indent=2).encode())
+    replace_file(file, json.dumps(read_own(file) | setup, indent=2).encode())
 
 
 def count_cards(pool, path=None):
@@ -190,7 +191,7 @@ def count_cards(pool, path=None):
 
 def check_pool(pool, path):
     """SimError if a pool is a file that the app writes in this matchup, under any name: it would be lost."""
-    for name in ("matchup.json", *REUSED, "decks.md", "plan.json"):
+    for name in ("matchup.json", *FILES, "plan.json"):
         with contextlib.suppress(OSError, ValueError):  # one of them isn't there
             if os.path.samefile(pool, path / name):
                 raise SimError(f"{Path(pool).name} can't be a pool: it's the same file as {name} in {path.name}, which "
@@ -200,13 +201,14 @@ def check_pool(pool, path):
 # Writing files. Another program may work in the same folder, and any name in it may be a link.
 
 def create_file(file, data):
-    """Write a new file, or leave nothing. FileExistsError if its name is taken."""
+    """Write a new file and return its stat, or leave nothing. FileExistsError if its name is taken."""
     if os.path.lexists(file):  # on Windows, "x" would follow a link whose target isn't there
         raise FileExistsError(17, "File exists", str(file))
     new = open(file, "xb")
     try:
         with new:
             new.write(data)
+        return file.stat()
     except BaseException:
         file.unlink(missing_ok=True)
         raise
@@ -218,15 +220,17 @@ def replace_file(file, data):
     create_file(new, data)
     try:
         os.replace(new, file)
-    except BaseException:
+    except OSError as error:
         new.unlink(missing_ok=True)
+        error.filename = str(file)  # the name the user knows
         raise
 
 
 # Building the decks
 
 def check_free(path):
-    """SimError if the matchup has decks, or may have. Only a decks folder that is empty or not there has none."""
+    """SimError if the matchup has decks, or may have, or has no place for the build's files.
+    Only a decks folder that is empty or not there has no decks."""
     decks = path / "decks"
     taken = SimError(f"{path.name} already has deck files, so nothing was built. Make a new matchup for new decks.")
     try:
@@ -240,6 +244,15 @@ def check_free(path):
                 raise taken
     except OSError as error:
         raise SimError(explain(error))
+    check_names(path)
+
+
+def check_names(path):
+    """SimError if something other than a file, or a link to one, has the name of a file that the build replaces."""
+    for name in FILES:
+        if os.path.lexists(path / name) and not (path / name).is_file():
+            raise SimError(f"{name} in {path.name} isn't a file, so the build can't save its own {name} there. "
+                           "Rename or move it.")
 
 
 def is_link(folder):
@@ -257,70 +270,76 @@ def build(engine, path, setup, model, progress):
     path.mkdir(parents=True, exist_ok=True)  # it may have been removed since its page opened
     work = Path(tempfile.mkdtemp(prefix="build-", dir=path))
     try:
-        if (path / "card_cache.json").exists():
-            shutil.copyfile(path / "card_cache.json", work / "card_cache.json")
+        cache = read_own(path / "card_cache.json")
+        if all(isinstance(cache.get(part), dict) for part in ("by_id", "by_name")):  # or the cards are fetched again
+            (work / "card_cache.json").write_text(json.dumps(cache, indent=1), encoding="utf-8")
         engine(setup["my_pool"], setup["opponent_pool"], work, model, setup["notes"], progress)
     except BaseException as error:
         try:
-            check_free(path)
-            put_in_place(work, path, decks=(work / "plan.json").exists())  # then only decks.md went wrong
+            # A whole plan.json has all its decks. decks.md isn't JSON, so it's left out: it may be half written.
+            whole = [name for name in (*FILES, "plan.json") if is_json(work / name)]
+            if whole:
+                check_free(path)
+                put_in_place(work, path, whole)
         except (SimError, OSError):
             raise SimError(f"{explain(error)}\nWhat this build got so far is in the folder {work.name} in {path.name}.")
         shutil.rmtree(work, ignore_errors=True)
         raise
-    kept = f"The new decks are complete in the folder {work.name} in it."
+    kept = f"The new decks are complete in the folder {work.name} in {path.name}."
     try:
-        put_in_place(work, path, decks=True)
+        put_in_place(work, path, (*FILES, "plan.json"))
     except FileExistsError:
         raise SimError(f"{path.name} got other deck files during the build, and those stay.\n{kept}")
-    except OSError as error:
+    except (SimError, OSError) as error:
         raise SimError(f"The new decks couldn't be put in {path.name}. {explain(error)}\n{kept}")
     shutil.rmtree(work, ignore_errors=True)
 
 
-def put_in_place(work, path, decks):
-    """Put a build's files in the matchup: the ones worth keeping, or with decks all of them, plan.json last.
-    If anything fails, the matchup gets back what it had. FileExistsError if it has decks."""
-    undo = []
-
-    def put(write, file, source):
-        write(file, source.read_bytes())
-        undo.append(functools.partial(remove_unchanged, file, file.stat()))
+def is_json(file):
+    """Whether a file was written to its end. An OSError doesn't tell, so then the build's folder must stay."""
     try:
-        if decks:
+        read_json(file)
+    except (FileNotFoundError, ValueError):
+        return False
+    return True
+
+
+def put_in_place(work, path, names):
+    """Put these files of a build in the matchup, first of all the decks if plan.json is one of them.
+    If that fails, the decks are taken back. FileExistsError if the matchup has decks."""
+    check_names(path)
+    decks, new_folder, made = path / "decks", False, []
+    try:
+        if "plan.json" in names:
             try:
-                (path / "decks").mkdir()
-                undo.append((path / "decks").rmdir)
+                decks.mkdir()
+                new_folder = True
             except FileExistsError:
-                if is_link(path / "decks") or any((path / "decks").iterdir()):
+                if is_link(decks) or any(decks.iterdir()):
                     raise
-            for deck in (work / "decks").iterdir():
-                put(create_file, path / "decks" / deck.name, deck)
-        for name in (*REUSED, "decks.md") if decks else REUSED:
-            if (work / name).exists():
-                with contextlib.suppress(FileNotFoundError):
-                    os.rename(path / name, work / f"old-{name}")  # itself, also if it's a link
-                    undo.append(functools.partial(put_back, work / f"old-{name}", path / name))
-                put(replace_file, path / name, work / name)
-        if decks:
-            put(create_file, path / "plan.json", work / "plan.json")
+            for name in (*(f"decks/{deck.name}" for deck in (work / "decks").iterdir()), "plan.json"):
+                made.append((path / name, create_file(path / name, (work / name).read_bytes())))
+        for name in FILES:
+            if name in names:
+                replace_file(path / name, (work / name).read_bytes())
     except BaseException:
-        for step in reversed(undo):
-            with contextlib.suppress(OSError):
-                step()
+        take_back(made)
+        if new_folder:
+            with contextlib.suppress(OSError):  # it isn't empty
+                decks.rmdir()
         raise
 
 
-def put_back(old, file):
-    if not os.path.lexists(file):
-        os.rename(old, file)
-
-
-def remove_unchanged(file, made):
-    """Remove a file this build made, unless another program has written to it since."""
-    now = file.stat()
-    if (now.st_ino, now.st_mtime_ns, now.st_size) == (made.st_ino, made.st_mtime_ns, made.st_size):
-        file.unlink()
+def take_back(made):
+    """Remove the files this build made, except what another program has written to since. A plan.json that stays keeps
+    its decks."""
+    for file, then in reversed(made):
+        with contextlib.suppress(OSError):
+            now = file.stat()
+            if (now.st_ino, now.st_mtime_ns, now.st_size) == (then.st_ino, then.st_mtime_ns, then.st_size):
+                file.unlink()
+        if file.name == "plan.json" and os.path.lexists(file):
+            return
 
 
 # The decks

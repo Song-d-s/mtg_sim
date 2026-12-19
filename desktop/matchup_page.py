@@ -176,7 +176,7 @@ class MatchupPage(QWidget):
         try:
             plan = matchups.read_plan(self.path)
         except SimError as damaged:
-            error = str(damaged)
+            error = "\n".join(filter(None, (error, str(damaged))))
         else:
             title = "Claude's analysis"
             self.add_row(title, look.plain_label(title), opens=lambda: self.show_view(

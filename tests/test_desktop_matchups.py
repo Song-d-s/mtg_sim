@@ -101,7 +101,11 @@ class FakeBuild:
         self.todo.put((step, counts))
 
     def finish(self, decks=None):
-        self.todo.put(lambda out_dir: write_result(out_dir, decks))
+        def step(out_dir):
+            for name in ("card_cache.json", "claude_reply.json"):
+                (out_dir / name).write_text("{}", encoding="utf-8")
+            write_result(out_dir, decks)
+        self.todo.put(step)
 
     def fail(self, error):
         def step(out_dir):
@@ -991,14 +995,27 @@ class EngineTest(ScreensTest):
                          ([], before, setup))
 
     def test_decks_that_turn_up_while_claude_works_stay_and_are_shown(self):
-        self.not_built()
-        self.during = lambda: write_result(self.path, result(name="Other"))
-        shown = self.build_again()
-        kept, = self.path.glob("build-*")
-        self.assertIn("Week 6 got other deck files during the build, and those stay.\nThe new decks are complete in the "
-                      f"folder {kept.name} in it.", shown)
-        self.assertEqual(texts(self.window.page.view)[0], "Me1 Other")
-        self.assertEqual(matchups.read_plan(kept)["mine"][0]["label"], "Me1 WU Flyers")
+        problem = "\nThis matchup's plan.json is missing or damaged, so its decks can't be shown."
+        for damaged in (False, True):
+            with self.subTest(damaged=damaged):
+                before = {}
+
+                def during():
+                    write_result(self.path, result(name="Other"))
+                    if damaged:
+                        (self.path / "plan.json").write_text('{"mine": [', encoding="utf-8")
+                    before.update(self.deck_files())
+                self.not_built()
+                self.during = during
+                shown = self.build_again()
+                kept, = self.path.glob("build-*")
+                self.assertIn("Week 6 got other deck files during the build, and those stay.\nThe new decks are "
+                              f"complete in the folder {kept.name} in Week 6.{problem * damaged}", shown)
+                self.assertTrue(self.window.page.error.isVisible())
+                self.assertEqual("Me1 Other" in texts(self.window.page.view), not damaged)
+                self.assertEqual(self.deck_files(), before)
+                self.assertEqual(matchups.read_plan(kept)["mine"][0]["label"], "Me1 WU Flyers")
+                self.path.rename(self.dir / f"Old {damaged}")
 
     def test_a_pool_that_is_also_matchup_json_is_refused_by_the_dialog_and_by_build_again(self):
         page = self.not_built()

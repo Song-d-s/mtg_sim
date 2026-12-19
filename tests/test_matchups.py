@@ -1,11 +1,13 @@
 """Tests for the desktop app's matchup folders. They run on plain Python, in throwaway folders."""
 import contextlib
 import io
+import itertools
 import json
 import os
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -318,22 +320,72 @@ class SetupTest(MatchupsTest):
                 self.assertEqual(matchups.read_setup(path), dict(empty, my_pool="a", opponent_pool="b"))
 
 
+class Faults:
+    """Counts the file-system steps that this thread makes after start() and lets one of them fail, or also all after
+    it. A write that fails has written half."""
+    EVENTS = {"open", "os.listdir", "os.mkdir", "os.remove", "os.rename", "os.rmdir", "os.scandir"}
+
+    def __init__(self):
+        self.thread = None  # whose steps are counted
+        sys.addaudithook(lambda event, args: self.step() if event in self.EVENTS else None)
+
+    def start(self, step, rest):
+        self.left, self.rest, self.thread = step, rest, threading.get_ident()
+
+    def step(self):
+        if self.thread != threading.get_ident():
+            return
+        self.left -= 1
+        if self.left == 0 or self.left < 0 and self.rest:
+            raise OSError(5, "Input/output error", "some file")
+
+    def stat(self, real):
+        def stat(*args, **kwargs):
+            self.step()
+            return real(*args, **kwargs)
+        return stat
+
+    def open(self, file, mode):
+        class HalfFile(io.FileIO):
+            def write(new, data):
+                try:
+                    self.step()
+                except OSError:
+                    super().write(data[:len(data) // 2])
+                    raise
+                return super().write(data)
+        return HalfFile(file, mode.replace("b", ""))
+
+    @contextlib.contextmanager
+    def patched(self):
+        with mock.patch.object(matchups, "open", self.open, create=True), \
+                mock.patch.object(os, "stat", self.stat(os.stat)), mock.patch.object(os, "lstat", self.stat(os.lstat)):
+            yield
+
+
+FAULTS = Faults()  # only one: an audit hook can't be removed
+
+
 class SaveSetupTest(MatchupsTest):
     """matchup.json gets a new file each time, so what it was linked to keeps its content."""
 
     def test_a_linked_matchup_json_is_replaced_and_the_other_file_stays(self):
+        theirs = {"my_pool": "their pool", "opponent_pool": "their other pool", "notes": "their notes", "games": 500}
+        empty = {"my_pool": "", "opponent_pool": "", "notes": ""}
         for name, hard in (("symlink", False), ("hard link", True)):
             for inside in (False, True):
                 with self.subTest(name, inside=inside):
                     path = self.matchup(f"{name} {inside}")
                     other = (path if inside else self.dir) / f"{name}.json"
-                    other.write_text('{"games": 500}', encoding="utf-8")
+                    other.write_text(json.dumps(theirs), encoding="utf-8")
                     make_link(path / "matchup.json", other, hard)
-                    matchups.save_setup(path, my_pool="a", opponent_pool="b", notes="")
-                    self.assertEqual(other.read_text(encoding="utf-8"), '{"games": 500}')
+                    # A link's content isn't the matchup's. A hard link can't be told from a file of its own.
+                    self.assertEqual(matchups.read_setup(path), {key: theirs[key] for key in empty} if hard else empty)
+                    matchups.save_setup(path, notes="Mine")
+                    self.assertEqual(other.read_text(encoding="utf-8"), json.dumps(theirs))
                     self.assertFalse((path / "matchup.json").is_symlink())
                     self.assertEqual(json.loads((path / "matchup.json").read_text(encoding="utf-8")),
-                                     {"games": 500, "my_pool": "a", "opponent_pool": "b", "notes": ""})
+                                     theirs | {"notes": "Mine"} if hard else {"notes": "Mine"})
 
     def test_a_save_that_fails_keeps_the_old_file_and_leaves_no_other(self):
         path = self.matchup("Week 6", matchup={"notes": "Old"})
@@ -405,15 +457,26 @@ class BuildTest(MatchupsTest):
         (self.path / name).parent.mkdir(exist_ok=True)
         (self.path / name).write_text(text, encoding="utf-8")
 
-    def check_kept(self, message, before, *more):
+    def check_kept(self, message, before):
         """The matchup is as it was, and the new decks are complete in the folder the message names."""
         self.assertEqual(self.files(), before)
         kept, = self.temporary()
         self.assertIn(kept.name, message)
-        self.assertEqual(sorted(self.files(kept)), sorted([*self.BUILT, *more]))
+        self.assertEqual(sorted(self.files(kept)), self.BUILT)
         kept.rename(self.dir / "Kept")
         self.assertEqual(self.listed()["Kept"].status, "Decks built")
         self.assertEqual(matchups.read_plan(self.dir / "Kept")["mine"][0]["label"], "Me1 WU Flyers")
+
+    def half_written(self, name, nth=1):
+        """The nth time the engine writes this file, the disk is full halfway."""
+        write, times = Path.write_text, itertools.count(1)
+
+        def write_text(file, data, **kwargs):
+            if file.name == name and next(times) == nth:
+                write(file, data[:len(data) // 2], **kwargs)
+                raise OSError(28, "No space left on device", str(file))
+            return write(file, data, **kwargs)
+        return mock.patch.object(Path, "write_text", write_text)
 
     def again(self):
         """A fresh matchup for the next subtest."""
@@ -530,28 +593,123 @@ class BuildTest(MatchupsTest):
                 with mock.patch.object(matchups, "open", open_after(happens, name), create=True):
                     error = self.build()
                 self.assertTrue(error.startswith("Week 6 got other deck files during the build"), error)
-                # The old decks.md can't go back when another build wrote one, so it stays with the new decks.
-                self.check_kept(error, before | {file: b"other" for file in theirs},
-                                *("old-decks.md" for file in theirs if file == "decks.md"))
+                self.check_kept(error, before | {file: b"other" for file in theirs})
 
-    def test_a_build_that_cannot_be_put_in_place_is_taken_back_and_kept(self):
-        replace = os.replace
-        for locked in ("card_cache.json", "pools.json", "decks.md"):
-            with self.subTest(locked):
+    def test_a_folder_with_the_name_of_a_file_the_build_makes_stays_with_everything_in_it(self):
+        for name in ("card_cache.json", "pools.json", "claude_reply.json", "decks.md", "plan.json", "decks"):
+            problem = "already has deck files" if name in ("plan.json", "decks") else f"{name} in Week 6 isn't a file"
+            with self.subTest(name, during=False):
                 self.again()
-                self.put("card_cache.json", self.CACHE)
-                self.put("pools.json", "old")
+                self.put(f"{name}/mine.txt", "mine")
                 before = self.files()
+                self.assertIn(problem, self.build())
+                self.assertEqual((self.requests, self.files(), self.temporary()), ([], before, []))
+            with self.subTest(name, during=True):
+                self.again()
+                self.during = lambda: self.put(f"{name}/mine.txt", "mine")
+                error = self.build()
+                self.assertIn(problem if name not in ("plan.json", "decks") else "got other deck files", error)
+                self.check_kept(error, {"matchup.json": b'{"notes": ""}', f"{name}/mine.txt": b"mine",
+                                        **({} if name == "decks" else {name: False})})
 
-                def replace_unless_locked(source, target):
-                    if Path(target) == self.path / locked:
-                        raise PermissionError(13, "Permission denied", str(target))
-                    return replace(source, target)
-                with mock.patch.object(os, "replace", replace_unless_locked):
+    def test_a_link_to_no_file_is_not_replaced_either(self):
+        (self.dir / "folder").mkdir()
+        for name in ("card_cache.json", "pools.json", "claude_reply.json", "decks.md"):
+            for target in (self.dir / "folder", self.dir / "gone"):
+                with self.subTest(name, target=target.name):
+                    self.again()
+                    make_link(self.path / name, target)
+                    self.assertIn(f"{name} in Week 6 isn't a file", self.build())
+                    self.assertEqual((self.requests, self.temporary()), ([], []))
+                    self.assertTrue(os.path.lexists(self.path / name))
+
+    def test_a_file_that_cannot_be_replaced_is_named_and_the_new_decks_are_kept(self):
+        replace = os.replace
+
+        def replace_unless_locked(source, target):
+            if Path(target).name == "pools.json":
+                raise PermissionError(13, "Permission denied", str(source), None, str(target))
+            return replace(source, target)
+        with mock.patch.object(os, "replace", replace_unless_locked):
+            error = self.build()
+        self.assertTrue(error.startswith("The new decks couldn't be put in Week 6. "
+                                         "Can't open pools.json: Permission denied.\n"), error)
+        (self.path / "card_cache.json").unlink()  # it got its place before
+        self.check_kept(error, {"matchup.json": b'{"notes": ""}'})
+        self.assertFalse((self.path / "decks").exists())
+
+    def test_decks_stay_when_their_plan_cannot_be_taken_back(self):
+        unlink = Path.unlink
+
+        def unlink_unless_locked(file, missing_ok=False):
+            if file == self.path / "plan.json":
+                raise PermissionError(13, "Permission denied", str(file))
+            unlink(file, missing_ok)
+
+        def replace(source, target):
+            if edited:
+                self.put("plan.json", "edited")
+            raise PermissionError(13, "Permission denied", str(source), None, str(target))
+        for edited in (False, True):
+            with self.subTest(edited=edited):
+                self.again()
+                with mock.patch.object(os, "replace", replace), \
+                        mock.patch.object(Path, "unlink", unlink if edited else unlink_unless_locked):
                     error = self.build()
-                self.assertIn(f"Can't open {locked}: Permission denied.", error)
-                self.assertFalse((self.path / "decks").exists())
-                self.check_kept(error, before)
+                self.assertIn(self.temporary()[0].name, error)
+                self.assertEqual(sorted(self.files()), ["decks/me1_WU-Flyers.dck", "decks/opp1_BR-Aggro.dck",
+                                                        "matchup.json", "plan.json"])
+
+    def test_whatever_step_of_saving_a_build_fails_nothing_is_lost(self):
+        engine = sealed_sim.build_decks
+
+        def build(kind, step, rest=False):
+            """Returns the error after the kind of build where this step of saving it fails, with rest every later one
+            too. FAULTS.left is above 0 if it has fewer steps."""
+            def build_then_count(*args):
+                try:
+                    with self.half_written("decks.md") if kind == "only decks.md fails" else contextlib.nullcontext():
+                        engine(*args)
+                finally:
+                    FAULTS.start(step, rest)
+            self.angels = 3 if kind == "wrong decks" else 2
+            try:
+                with FAULTS.patched(), mock.patch.object(sealed_sim, "build_decks", build_then_count):
+                    return self.build()
+            finally:
+                FAULTS.thread, self.angels = None, 2
+        for kind, empty, rest in (  # empty: an empty decks folder is there. rest: every step after it fails too
+                ("built", False, False), ("built", True, False), ("built", False, True), ("wrong decks", False, False),
+                ("wrong decks", False, True), ("only decks.md fails", False, False)):
+            self.again()
+            build(kind, 1000)
+            paid = {name: content for name, content in self.files().items()
+                    if (name in ("card_cache.json", "claude_reply.json") if kind == "wrong decks" else
+                        name == "plan.json" or name.startswith("decks/"))}
+            for step in itertools.count(1):
+                with self.subTest(kind, empty=empty, rest=rest, step=step):
+                    self.again()
+                    for name, text in (("notes.txt", "mine"), ("old/notes.txt", "mine"), ("pools.json", "old")):
+                        self.put(name, text)
+                    if empty:
+                        (self.path / "decks").mkdir()
+                    before = self.files()
+                    error, after = build(kind, step, rest), self.files()
+                    complete = paid.items() <= after.items()
+                    self.assertEqual(before | {"pools.json": after["pools.json"]},
+                                     {name: after.get(name) for name in before})
+                    self.assertIn(after["pools.json"][-1:], (b"d", b"}"))  # the old one or a whole new one
+                    self.assertTrue((self.path / "decks").is_dir() or not empty)
+                    if not complete:
+                        kept, = self.temporary()
+                        self.assertLessEqual(paid.items(), self.files(kept).items())
+                        self.assertIn(kept.name, error)
+                    if not rest:  # if removing fails too, a part can stay
+                        self.assertEqual("plan.json" in after, kind != "wrong decks" and complete)
+                        self.assertTrue("plan.json" in after or self.build() == "")  # nothing is in its way
+                if FAULTS.left > 0:
+                    break
+            self.assertGreater(step, 5)
 
     def test_linked_files_outside_the_matchup_never_change(self):
         for name in ("card_cache.json", "pools.json", "claude_reply.json", "decks.md"):
@@ -583,6 +741,59 @@ class BuildTest(MatchupsTest):
         self.assertEqual(self.build(), "")
         self.assertEqual(self.requests, ["decks"])  # the cards weren't fetched again
         self.assertNotIn(b'"count": 3,', self.files()["claude_reply.json"])
+
+    def test_half_a_plan_is_not_put_in_the_matchup(self):
+        with self.half_written("plan.json"):
+            self.assertEqual(self.build(), "Can't open plan.json: No space left on device.")
+        self.assertEqual(sorted(self.files()), ["card_cache.json", "claude_reply.json", "matchup.json", "pools.json"])
+        self.assertEqual((self.temporary(), (self.path / "decks").exists()), ([], False))
+        self.assertEqual(self.build(), "")
+        self.assertEqual(self.listed()["Week 6"].status, "Decks built")
+
+    def test_decks_are_kept_when_only_decks_md_fails_but_not_half_of_that(self):
+        with self.half_written("decks.md"):
+            self.assertEqual(self.build(), "Can't open decks.md: No space left on device.")
+        self.assertEqual(sorted(self.files()), sorted({*self.BUILT, "matchup.json"} - {"decks.md"}))
+        self.assertEqual((self.temporary(), self.listed()["Week 6"].status), ([], "Decks built"))
+
+    def test_half_a_card_cache_does_not_replace_a_good_one(self):
+        good = '{"by_id": {}, "by_name": {"old card": {}}}'
+        for nth in (1, 2):  # taken over from the matchup, and saved with the new cards
+            with self.subTest(nth=nth):
+                self.again()
+                self.put("card_cache.json", good)
+                with self.half_written("card_cache.json", nth):
+                    self.assertEqual(self.build(), "Can't open card_cache.json: No space left on device.")
+                self.assertEqual(self.files(), {"matchup.json": b'{"notes": ""}', "card_cache.json": good.encode()})
+                self.assertEqual(self.temporary(), [])
+                self.assertEqual(self.build(), "")
+                self.assertIn(b"old card", self.files()["card_cache.json"])
+
+    def test_a_damaged_card_cache_is_fetched_again(self):
+        for damaged in ("", "{", "[]", "5", '{"by_id": {}}', '{"by_id": [], "by_name": []}', "\x00"):
+            with self.subTest(damaged):
+                self.again()
+                self.put("card_cache.json", damaged)
+                self.assertEqual(self.build(), "")
+                self.assertEqual(self.requests, ["cards", "decks"])
+                self.assertEqual(sorted(json.loads(self.files()["card_cache.json"])), ["by_id", "by_name"])
+
+    def test_the_content_of_a_linked_card_cache_never_gets_into_the_matchup(self):
+        for content in ("my secret", '{"my secret": 1}', '{"by_id": {}, "by_name": {"my secret": {}}}'):
+            for ending in ("built", "kept", "failed"):
+                with self.subTest(content, ending=ending):
+                    self.again()
+                    outside = self.dir / "outside.json"
+                    outside.write_text(content, encoding="utf-8")
+                    make_link(self.path / "card_cache.json", outside)
+                    self.angels = 3 if ending == "failed" else 2
+                    if ending == "kept":
+                        self.during = lambda: self.put("plan.json")
+                    self.assertEqual(not self.build(), ending == "built")
+                    self.assertEqual((self.requests[0], outside.read_text(encoding="utf-8")), ("cards", content))
+                    self.assertEqual([file for file in self.path.rglob("*") if file.is_file() and not file.is_symlink()
+                                      and b"my secret" in file.read_bytes()], [])
+                    self.assertEqual(len(self.temporary()), ending == "kept")
 
     def test_a_failed_build_does_not_touch_decks_that_turned_up(self):
         self.angels = 3
