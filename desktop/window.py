@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDial
 
 import sealed_sim
 from desktop import look, matchups
+from desktop.chat_panel import Chats
 from desktop.matchup_page import MatchupPage, Task, add_row, has_key, heading, key_notice
 from sealed_sim import SimError
 
@@ -339,6 +340,7 @@ class MainWindow(QMainWindow):
         self.build = build
         self.building = None  # the Task of the build that is running; only one at a time
         self.errors = {}  # {matchup folder: what went wrong in its last build}, while the app runs
+        self.chats = Chats(new_settings)
         self.leaving = False
         self.setWindowTitle("Sealed deck sim")
         self.setMinimumWidth(560)
@@ -382,6 +384,7 @@ class MainWindow(QMainWindow):
         page.back.connect(self.show_list)
         page.build.connect(lambda setup: self.start_build(path, setup))
         page.change.connect(lambda: self.edit_matchup(path))
+        page.add_chat(self.chats.panel(path, building))
         self.show_page(page)
         page.setFocus()
 

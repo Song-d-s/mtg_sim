@@ -24,12 +24,12 @@ MARKS = (("○", "Not started", "secondary"), ("●", "In progress", "active"), 
 
 
 def has_key():
-    """Whether the API key is set. The app never handles its value."""
+    """Whether the API key is set. The app never shows or saves its value."""
     return bool(os.environ.get("ANTHROPIC_API_KEY"))
 
 
-def key_notice():
-    return look.NoticeLabel("ANTHROPIC_API_KEY is not set\nBuilding decks needs it. Set it, then restart the app.")
+def key_notice(use="Building decks"):
+    return look.NoticeLabel(f"ANTHROPIC_API_KEY is not set\n{use} needs it. Set it, then restart the app.")
 
 
 class Task(QObject):
@@ -114,8 +114,8 @@ def card_table(title, cards):
 
 
 class MatchupPage(QWidget):
-    """One matchup, as its folder is when the page opens. Its tabs are in self.tabs, and the Decks tab's panels side by
-    side in self.panels. error is what went wrong in its last build."""
+    """One matchup, as its folder is when the page opens. Its tabs are in self.tabs, and the Decks tab's panels in
+    self.panels. error is what went wrong in its last build."""
     back, change = Signal(), Signal()
     build = Signal(object)  # the pools and notes the page shows
 
@@ -154,8 +154,10 @@ class MatchupPage(QWidget):
         self.view = QScrollArea(accessibleName="Open deck", widgetResizable=True)
         for panel in (self.list, self.view):
             panel.setProperty("look", "panel")
-        self.panels.addWidget(self.list)
-        self.panels.addWidget(self.view, 1)
+        side_by_side = QHBoxLayout(spacing=14)
+        side_by_side.addWidget(self.list)
+        side_by_side.addWidget(self.view, 1)
+        self.panels.addLayout(side_by_side, 1)
         self.tabs.addTab(decks, "Decks")
 
         self.views = []  # what each row of the list opens
@@ -169,6 +171,17 @@ class MatchupPage(QWidget):
         else:
             self.show_decks(error)
         self.setFocusProxy(self.list if self.list.currentItem() else self.view)
+
+    def add_chat(self, panel):
+        """Add the chat at the right of the decks. In a narrow window it's below them."""
+        self.chat = panel
+        self.panels.addWidget(panel)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        narrow = self.width() < 1152  # the open deck would have less than 480 pixels beside the chat
+        self.panels.setDirection(QHBoxLayout.Direction.TopToBottom if narrow else QHBoxLayout.Direction.LeftToRight)
+        self.panels.setStretch(1, int(narrow))  # below the decks, the chat is as high as they are
 
     # The deck list
 
