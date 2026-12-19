@@ -63,19 +63,46 @@ if hasattr(sys.stdout, "reconfigure"):
 
 
 class SimError(Exception):
-    """A user-readable error. main() turns it into an exit; other callers can show it."""
+    """A user-readable error. main() turns it into an exit; other callers can show it.
+    problems lists what is wrong with the decks, when that is the error."""
+
+    def __init__(self, message, problems=()):
+        super().__init__(message)
+        self.problems = list(problems)
 
 
 # --------------------------------------------------------------------------- pools
 
 def load_pool(path):
     """Read a pool file. Accepts a CSV export with Quantity/Name/Set code/
-    Collector number/Scryfall ID columns, or a plain list like '2 Horta'."""
+    Collector number/Scryfall ID columns, or a plain list like '2 Horta'.
+    A file that can't be read as one is a SimError that names it."""
+    name = Path(path).name or path
+    try:
+        entries = parse_pool(path)
+    except OSError as err:
+        raise SimError(f"Can't open {name}: {err.strerror or type(err).__name__}.")
+    except UnicodeDecodeError:
+        raise SimError(f"{name} isn't plain text (UTF-8).\nSave it again as a CSV or text file.")
+    except csv.Error as err:
+        raise SimError(f"{name} can't be read as a pool.\nIts CSV is broken: {err}.")
+    except ValueError:
+        raise SimError(f"{name} can't be read as a pool.\nCheck that every quantity is a whole number.")
+    if not entries:
+        raise SimError(f"No cards found in {path}")
+    return entries
+
+
+def parse_pool(path):
     text = Path(path).read_text(encoding="utf-8-sig")
     lines = [l for l in text.splitlines() if l.strip()]
     entries = []
     if lines and "," in lines[0] and "name" in lines[0].lower():
-        for row in csv.DictReader(lines):
+        reader = csv.DictReader(lines)
+        for row in reader:
+            if None in row:
+                raise SimError(f"{Path(path).name} can't be read as a pool.\nThis line has more columns than the first "
+                               f"line: {lines[reader.line_num - 1][:80]}")
             row = {(k or "").strip().lower(): (v or "").strip() for k, v in row.items()}
             name = row.get("name")
             if not name:
@@ -98,8 +125,6 @@ def load_pool(path):
                                 "set": m.group(3) or "", "number": m.group(4) or "", "id": ""})
             else:
                 entries.append({"qty": 1, "name": line, "set": "", "number": "", "id": ""})
-    if not entries:
-        raise SimError(f"No cards found in {path}")
     return entries
 
 
@@ -450,7 +475,8 @@ def write_decks(result, out_dir):
             lines += ["[Sideboard]", ""]
             (deck_dir / fname).write_text("\n".join(lines), encoding="utf-8")
             plan[side].append({"label": label, "file": fname, "likelihood": d.get("likelihood", 0),
-                               "colors": d.get("colors", ""), "plan": d.get("plan", "")})
+                               "colors": d.get("colors", ""), "plan": d.get("plan", ""),
+                               "sideboard_notes": d.get("sideboard_notes", "")})
             summary += [f"## {label} ({d.get('colors', '')})"
                         + (f" - likelihood {d['likelihood']:.0%}" if side == "theirs" else ""), "",
                         d.get("plan", ""), ""]
@@ -465,14 +491,20 @@ def write_decks(result, out_dir):
 
 # --------------------------------------------------------------------------- commands
 
-def prepare_pools(args, out_dir):
+def no_progress(step, counts):
+    """build_decks' progress when nobody follows it."""
+
+
+def prepare_pools(mine, opp, out_dir, progress=no_progress):
     out_dir.mkdir(parents=True, exist_ok=True)
-    mine, theirs = load_pool(args.mine), load_pool(args.opp)
+    mine, theirs = load_pool(mine), load_pool(opp)
+    progress("pools", tuple(sum(e["qty"] for e in entries) for entries in (mine, theirs)))
     print("Fetching card text from Scryfall...")
     cache = fetch_card_data(mine + theirs, out_dir / "card_cache.json")
     my_pool, opp_pool = build_pool(mine, cache), build_pool(theirs, cache)
     (out_dir / "pools.json").write_text(json.dumps({"mine": my_pool, "theirs": opp_pool}, indent=1),
                                         encoding="utf-8")
+    progress("cards", None)
     return my_pool, opp_pool
 
 
@@ -488,29 +520,24 @@ def finish_decks(result, my_pool, opp_pool, out_dir):
     return True
 
 
-def cmd_build(args):
-    out_dir = Path(args.out)
-    my_pool, opp_pool = prepare_pools(args, out_dir)
-    prompt = build_user_prompt(my_pool, opp_pool, args.notes)
+def build_decks(mine, opp, out_dir, model=DEFAULT_MODEL, notes="", progress=no_progress):
+    """Have Claude build the decks for two pool files and write them to out_dir. For build and the desktop app.
 
-    if args.manual:
-        schema = json.dumps(SUBMIT_TOOL["input_schema"], indent=1)
-        system = SYSTEM_PROMPT.replace("submit the decks with the submit_decks tool",
-                                       "give the decks as JSON")
-        text = (system + "\n\n" + prompt + "\n\nReply with ONLY a JSON object matching this "
-                "schema, in one code block:\n```json\n" + schema + "\n```\n")
-        (out_dir / "prompt.md").write_text(text, encoding="utf-8")
-        print(f"\nWrote {out_dir / 'prompt.md'}. Paste it into a Claude chat, save the JSON reply as "
-              f"a file, then run:\n  python sealed_sim.py import --out {out_dir} --reply reply.json")
-        return
-
+    progress(step, counts) is called at each step: "pools" once both are read (counts is then how many cards each
+    file lists, else None), "cards" once the card text is there, "building" before each request to Claude, and
+    "checked" once every deck fits its pool. Decks that still don't after two fixes raise a SimError with problems.
+    """
+    out_dir = Path(out_dir)
+    my_pool, opp_pool = prepare_pools(mine, opp, out_dir, progress)
+    prompt = build_user_prompt(my_pool, opp_pool, notes)
     api_key = os.environ.get("ANTHROPIC_API_KEY")
     if not api_key:
         raise SimError("Set the ANTHROPIC_API_KEY environment variable, or use --manual.")
     messages = [{"role": "user", "content": prompt}]
-    print(f"Asking {args.model} to build the decks (this can take a minute or two)...")
+    print(f"Asking {model} to build the decks (this can take a minute or two)...")
     for round_no in range(3):
-        resp = call_claude(messages, args.model, api_key)
+        progress("building", None)
+        resp = call_claude(messages, model, api_key)
         block = find_tool_use(resp)
         usage = resp.get("usage", {})
         print(f"  tokens used: {usage.get('input_tokens', '?')} in, {usage.get('output_tokens', '?')} out")
@@ -520,7 +547,7 @@ def cmd_build(args):
         if not problems:
             break
         if round_no == 2:
-            raise SimError("Claude's decks still had problems after two fixes:\n  " + "\n  ".join(problems))
+            raise SimError("Claude's decks still had problems after two fixes:\n  " + "\n  ".join(problems), problems)
         print("  Fixing deck problems:\n    " + "\n    ".join(problems))
         messages += [
             {"role": "assistant", "content": resp["content"]},
@@ -530,8 +557,25 @@ def cmd_build(args):
                            + "\nFix them and call submit_decks again with all decks.",
             }]},
         ]
+    progress("checked", None)
     print("\nAnalysis:\n" + result.get("analysis", ""))
     finish_decks(result, my_pool, opp_pool, out_dir)
+
+
+def cmd_build(args):
+    if not args.manual:
+        build_decks(args.mine, args.opp, args.out, args.model, args.notes)
+        return
+    out_dir = Path(args.out)
+    prompt = build_user_prompt(*prepare_pools(args.mine, args.opp, out_dir), args.notes)
+    schema = json.dumps(SUBMIT_TOOL["input_schema"], indent=1)
+    system = SYSTEM_PROMPT.replace("submit the decks with the submit_decks tool",
+                                   "give the decks as JSON")
+    text = (system + "\n\n" + prompt + "\n\nReply with ONLY a JSON object matching this "
+            "schema, in one code block:\n```json\n" + schema + "\n```\n")
+    (out_dir / "prompt.md").write_text(text, encoding="utf-8")
+    print(f"\nWrote {out_dir / 'prompt.md'}. Paste it into a Claude chat, save the JSON reply as "
+          f"a file, then run:\n  python sealed_sim.py import --out {out_dir} --reply reply.json")
 
 
 def cmd_import(args):

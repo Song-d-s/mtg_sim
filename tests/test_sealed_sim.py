@@ -97,6 +97,28 @@ class LoadPoolTest(TempDirTest):
                 self.assertIsInstance(cm.exception, Exception)
                 self.assertEqual(str(cm.exception), f"No cards found in {path}")
 
+    def test_a_file_that_cannot_be_read_as_a_pool_is_a_plain_error(self):
+        path = self.dir / "pool.csv"
+        for content, part in ((None, "Can't open pool.csv: "),
+                              ("2 Æther Vial".encode("cp1252"), "pool.csv isn't plain text (UTF-8)"),
+                              (b"PK\x03\x04\xff\xfe", "pool.csv isn't plain text (UTF-8)"),
+                              (b"Quantity,Name\ntwo,Horta\n", "Check that every quantity is a whole number"),
+                              (b"Quantity,Name\n1.5,Horta\n", "Check that every quantity is a whole number"),
+                              (b"9" * 5000 + b" Horta\n", "Check that every quantity is a whole number"),
+                              (b"Quantity,Name\n1,Bolt\n1,Horta,extra\n", "than the first line: 1,Horta,extra"),
+                              (b"Quantity,Name\n1,Horta,\n", "than the first line: 1,Horta,"),
+                              (b"Quantity,Name\n1," + b"x" * 200_000, "Its CSV is broken: ")):
+            with self.subTest((content or b"missing")[:40]):
+                if content is not None:
+                    path.write_bytes(content)
+                with self.assertRaises(sealed_sim.SimError) as cm:
+                    sealed_sim.load_pool(path)
+                self.assertIn(part, str(cm.exception))
+                self.assertIn("pool.csv", str(cm.exception))
+        with self.assertRaises(sealed_sim.SimError) as cm:
+            sealed_sim.load_pool(self.dir)  # a folder
+        self.assertTrue(str(cm.exception).startswith(f"Can't open {self.dir.name}: "), cm.exception)
+
 
 class SimErrorTest(TempDirTest):
     def test_cli_prints_message_and_exits_1_on_empty_pool(self):
@@ -632,6 +654,207 @@ class DeckBuildingCliTest(TempDirTest):
         self.assertEqual(text.count('"additionalProperties": false'), 5)
         self.assertNotIn('"strict"', text)
         self.assertEqual(self.calls, [])
+
+
+class BuildCommandTest(TempDirTest):
+    """The build command end to end: its requests byte for byte, the files it writes and what it prints."""
+    KEY = "sk-ant-dummy-build-key"
+
+    def setUp(self):
+        super().setUp()
+        self.run_dir = self.dir / "run"
+        self.mine = self.write("mine.csv", "Quantity,Name,Scryfall ID\n2,Horta,id-1\n8,Forest,\n")
+        self.opp = self.write("opp.txt", "1 Lightning Bolt\n")
+        self.calls, self.replies, self.out = [], [], io.StringIO()
+        for p in (mock.patch.object(sealed_sim, "http_json", self.fake_http_json),
+                  mock.patch.object(sealed_sim.time, "sleep"),
+                  mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": self.KEY}),
+                  mock.patch.object(sys, "stdout", self.out)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def fake_http_json(self, url, payload=None, headers=None, timeout=60):
+        self.calls.append((url, json.dumps(payload), headers, timeout))  # as sent: the messages grow afterwards
+        if url == sealed_sim.SCRYFALL_COLLECTION:
+            card = {"cmc": 4, "type_line": "Creature", "rarity": "common", "color_identity": ["G"],
+                    "oracle_text": "Trample", "power": "4", "toughness": "4"}
+            return {"data": [dict(card, id="id-1", name="Horta", mana_cost="{3}{G}"),
+                             dict(card, id="id-2", name="Lightning Bolt", mana_cost="{R}")]}
+        n = len(self.calls)
+        return {"content": [{"type": "text", "text": f"Thoughts {n}"},
+                            {"type": "tool_use", "id": f"call-{n}", "name": "submit_decks",
+                             "input": self.replies.pop(0)}],
+                "usage": {"input_tokens": 100 * n, "output_tokens": n}}
+
+    def result(self, my_card="horta", hortas=2, opp_forests=39):
+        """Claude's decks. The pool writes the card "Horta": the deck check corrects my_card to that."""
+        def deck(name, count, card, forests, **more):
+            return {"name": name, "colors": "G", "likelihood": 0.5, "plan": f"{name} wins.",
+                    "main": [{"count": count, "name": card}, {"count": forests, "name": "Forest"}], **more}
+        return {"analysis": "Green is deep.",
+                "my_decks": [deck("Stompy", hortas, my_card, 38, sideboard_notes="More Hortas.")],
+                "opponent_decks": [deck(name, 1, "Lightning Bolt", opp_forests) for name in ("Burn", "Bolts")]}
+
+    def build(self, *extra):
+        argv = ["sealed_sim.py", "build", "--mine", str(self.mine), "--opp", str(self.opp),
+                "--out", str(self.run_dir), "--model", "some-model", "--notes", "They like red.", *extra]
+        with mock.patch.object(sys, "argv", argv):
+            sealed_sim.main()
+
+    def check_requests(self, *fixes):
+        """One Scryfall lookup, then one Claude request and one more for each (result sent back, its problems)."""
+        self.assertEqual(self.calls[0], (
+            sealed_sim.SCRYFALL_COLLECTION,
+            json.dumps({"identifiers": [{"id": "id-1"}, {"name": "Lightning Bolt"}]}),
+            {"User-Agent": sealed_sim.USER_AGENT, "Accept": "application/json", "Content-Type": "application/json"},
+            60))
+        prompt = ("=== MY POOL: 2 cards, plus unlimited basic lands ===\n"
+                  "2x Horta | {3}{G} | Creature | 4/4 | common | Trample\n\n"
+                  "=== OPPONENT'S POOL: 1 cards, plus unlimited basic lands ===\n"
+                  "1x Lightning Bolt | {R} | Creature | 4/4 | common | Trample\n\n"
+                  "Extra notes from the user:\nThey like red.\n\n"
+                  "Build 2-3 decks for MY POOL and predict the opponent's 2-3 most likely decks.")
+        messages = [{"role": "user", "content": prompt}]
+        for n, (result, problems) in enumerate(fixes, 2):
+            messages += [
+                {"role": "assistant", "content": [
+                    {"type": "text", "text": f"Thoughts {n}"},
+                    {"type": "tool_use", "id": f"call-{n}", "name": "submit_decks", "input": result}]},
+                {"role": "user", "content": [{
+                    "type": "tool_result", "tool_use_id": f"call-{n}", "is_error": True,
+                    "content": "These decks break the pool rules:\n- " + "\n- ".join(problems)
+                               + "\nFix them and call submit_decks again with all decks."}]}]
+        expected = [(sealed_sim.ANTHROPIC_URL,
+                     json.dumps({"model": "some-model", "max_tokens": 16000, "system": sealed_sim.SYSTEM_PROMPT,
+                                 "tools": [sealed_sim.SUBMIT_TOOL], "tool_choice": {"type": "auto"},
+                                 "messages": messages[:1 + 2 * i]}),
+                     {"x-api-key": self.KEY, "anthropic-version": "2023-06-01", "content-type": "application/json"},
+                     600) for i in range(len(fixes) + 1)]
+        self.assertEqual(self.calls[1:], expected)
+
+    def files(self):
+        return {p.relative_to(self.run_dir).as_posix(): p.read_text(encoding="utf-8")
+                for p in self.run_dir.rglob("*") if p.is_file()}
+
+    START = ("Fetching card text from Scryfall...\n  Scryfall: looking up 2 cards...\n"
+             "Asking some-model to build the decks (this can take a minute or two)...\n")
+
+    def finish_text(self):
+        return ("\nAnalysis:\nGreen is deep.\n\nWrote 1 of your decks and 2 opponent decks to "
+                f"{self.run_dir / 'decks'}\nRead {self.run_dir / 'decks.md'} to review them before simulating.\n")
+
+    def test_a_clean_build(self):
+        self.replies = [self.result()]
+        self.build()
+        self.check_requests()
+        self.assertEqual(self.out.getvalue(), self.START + "  tokens used: 200 in, 2 out\n" + self.finish_text())
+        files = self.files()
+        self.assertEqual(sorted(files), ["card_cache.json", "claude_reply.json", "decks.md", "decks/me1_Stompy.dck",
+                                         "decks/opp1_Burn.dck", "decks/opp2_Bolts.dck", "plan.json", "pools.json"])
+        self.assertEqual(json.loads(files["claude_reply.json"]), self.result())
+        self.assertEqual({side: {name: card["qty"] for name, card in pool.items()}
+                          for side, pool in json.loads(files["pools.json"]).items()},
+                         {"mine": {"Horta": 2}, "theirs": {"Lightning Bolt": 1}})
+        self.assertEqual(files["decks/me1_Stompy.dck"],
+                         "[metadata]\nName=Me1-Stompy\n[Main]\n2 Horta\n38 Forest\n[Sideboard]\n")
+        plan = json.loads(files["plan.json"])
+        self.assertEqual([d["label"] for d in plan["mine"] + plan["theirs"]], ["Me1 Stompy", "Opp1 Burn", "Opp2 Bolts"])
+        self.assertNotIn(self.KEY, "".join(files.values()) + self.out.getvalue())
+
+    def test_a_build_fixed_on_the_second_try(self):
+        self.replies = [self.result(hortas=3), self.result()]
+        self.build()
+        problem = "My deck 'Stompy': 3x \"Horta\" but the pool only has 2"
+        self.check_requests((self.result("Horta", hortas=3), [problem]))
+        self.assertEqual(self.out.getvalue(),
+                         self.START + "  tokens used: 200 in, 2 out\n  Fixing deck problems:\n    " + problem
+                         + "\n  tokens used: 300 in, 3 out\n" + self.finish_text())
+        files = self.files()
+        self.assertEqual(json.loads(files["claude_reply.json"]), self.result())
+        self.assertIn("\n2 Horta\n", files["decks/me1_Stompy.dck"])
+
+    def test_a_build_that_fails_three_times(self):
+        self.replies = [self.result(opp_forests=38) for _ in range(3)]
+        problems = [f"Opponent deck '{name}': only 39 cards (needs at least 40)" for name in ("Burn", "Bolts")]
+        with self.assertRaises(SystemExit) as cm:
+            self.build()
+        self.assertEqual(cm.exception.code,
+                         "Claude's decks still had problems after two fixes:\n  " + "\n  ".join(problems))
+        self.check_requests(*[(self.result("Horta", opp_forests=38), problems)] * 2)
+        fixing = "  Fixing deck problems:\n    " + "\n    ".join(problems) + "\n"
+        self.assertEqual(self.out.getvalue(), self.START + "  tokens used: 200 in, 2 out\n" + fixing
+                         + "  tokens used: 300 in, 3 out\n" + fixing + "  tokens used: 400 in, 4 out\n")
+        self.assertEqual(sorted(self.files()), ["card_cache.json", "claude_reply.json", "pools.json"])
+
+    def test_a_pool_that_cannot_be_read_is_a_message_and_nothing_is_fetched(self):
+        self.mine.write_text("Quantity,Name\n1,Horta,extra\n", encoding="utf-8")
+        for path in (self.mine, self.dir / "gone.csv"):
+            self.mine = path
+            with self.subTest(path.name), self.assertRaises(SystemExit) as cm:
+                self.build()
+            self.assertIn(path.name, str(cm.exception.code))
+        self.assertEqual(self.calls, [])
+
+    def old_decks(self, name):
+        path = self.run_dir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("old", encoding="utf-8")
+
+    def test_the_command_line_replaces_decks(self):
+        for name in ("plan.json", "decks/me1_Stompy.dck"):
+            self.old_decks(name)
+        self.replies = [self.result()]
+        self.build()
+        self.check_requests()
+        self.assertNotIn("old", self.files().values())
+
+    def build_decks(self):
+        """The same build through the function the desktop app calls. Returns (progress steps, SimError or None)."""
+        steps, error = [], None
+        try:
+            sealed_sim.build_decks(self.mine, self.opp, self.run_dir, "some-model", "They like red.",
+                                   progress=lambda *step: steps.append((*step, len(self.calls))))
+        except sealed_sim.SimError as err:
+            error = err
+        return steps, error
+
+    def test_progress_tells_each_step_as_it_is_reached(self):
+        self.replies = [self.result(hortas=3), self.result()]
+        steps, error = self.build_decks()
+        self.assertIsNone(error)
+        # Each with the requests made so far: the step is told before the wait it's about. My 8 Forests count.
+        self.assertEqual(steps, [("pools", (10, 1), 0), ("cards", None, 1), ("building", None, 1),
+                                 ("building", None, 2), ("checked", None, 3)])
+        self.check_requests(
+            (self.result("Horta", hortas=3), ["My deck 'Stompy': 3x \"Horta\" but the pool only has 2"]))
+        self.assertIn("plan.json", self.files())
+
+    def test_the_error_after_two_fixes_also_lists_the_problems(self):
+        self.replies = [self.result(opp_forests=38) for _ in range(3)]
+        steps, error = self.build_decks()
+        self.assertEqual(error.problems, [f"Opponent deck '{name}': only 39 cards (needs at least 40)"
+                                          for name in ("Burn", "Bolts")])
+        self.assertEqual(str(error), "Claude's decks still had problems after two fixes:\n  "
+                         + "\n  ".join(error.problems))
+        self.assertEqual([name for name, *_ in steps], ["pools", "cards"] + ["building"] * 3)
+        self.assertEqual(sealed_sim.SimError("Other").problems, [])
+
+    def test_a_missing_key_stops_before_claude_is_asked_and_manual_needs_none(self):
+        with mock.patch.dict(os.environ):
+            del os.environ["ANTHROPIC_API_KEY"]
+            with self.assertRaises(SystemExit) as cm:
+                self.build()
+            self.assertEqual(cm.exception.code, "Set the ANTHROPIC_API_KEY environment variable, or use --manual.")
+            self.assertEqual(sorted(self.files()), ["card_cache.json", "pools.json"])
+            self.out.truncate(0)
+            self.out.seek(0)
+            self.build("--manual")
+        self.assertEqual([url for url, *_ in self.calls], [sealed_sim.SCRYFALL_COLLECTION])  # the second time: cached
+        self.assertEqual(sorted(self.files()), ["card_cache.json", "pools.json", "prompt.md"])
+        self.assertEqual(self.out.getvalue(), (
+            "Fetching card text from Scryfall...\n"
+            f"\nWrote {self.run_dir / 'prompt.md'}. Paste it into a Claude chat, save the JSON reply as "
+            f"a file, then run:\n  python sealed_sim.py import --out {self.run_dir} --reply reply.json\n"))
 
 
 class SlimCardTest(unittest.TestCase):
@@ -1845,7 +2068,9 @@ class WriteDecksTest(TempDirTest):
         self.assertEqual(plan, json.loads((self.dir / "plan.json").read_text(encoding="utf-8")))
         self.assertEqual(plan["analysis"], "Green is deep.")
         self.assertEqual(plan["mine"], [{"label": "Me1 RG Landfall", "file": "me1_RG-Landfall.dck",
-                                         "likelihood": 0, "colors": "RG", "plan": "Ramp and stomp."}])
+                                         "likelihood": 0, "colors": "RG", "plan": "Ramp and stomp.",
+                                         "sideboard_notes": "Bring in Bolt."}])
+        self.assertEqual([o["sideboard_notes"] for o in plan["theirs"]], ["", ""])  # Claude may leave them out
         self.assertEqual([(o["label"], o["file"], o["likelihood"]) for o in plan["theirs"]], [
             ("Opp1 Opp Deck 1", "opp1_Opp-Deck-1.dck", 0.75),
             ("Opp2 Opp Deck 2", "opp2_Opp-Deck-2.dck", 0.25),

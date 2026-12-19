@@ -85,12 +85,14 @@ class DesktopTest(unittest.TestCase):
         dialog.matchup_folder.setText(matchup_folder)
         dialog.model.setCurrentText(model)
 
-    def shown(self):
-        return [self.window.forge_jar.text(), self.window.matchup_folder.text(), self.window.model.text()]
+    def in_use(self):
+        """The settings the app works with now."""
+        settings = self.saved()
+        return [settings.value("forge_jar"), settings.value("matchup_folder"), settings.value("model")]
 
     def test_defaults_when_nothing_is_saved(self):
         self.assertTrue(self.window.isVisible())
-        self.assertEqual(self.shown(), ["Not set", "Not set", sealed_sim.DEFAULT_MODEL])
+        self.assertEqual(self.in_use(), [None] * 3)
         dialog = self.open_dialog()
         self.assertEqual(self.fields(dialog), ["", "", sealed_sim.DEFAULT_MODEL])
         self.assertEqual([dialog.model.itemText(i) for i in range(dialog.model.count())],
@@ -106,32 +108,30 @@ class DesktopTest(unittest.TestCase):
         for field in (dialog.forge_jar, dialog.matchup_folder, dialog.model):
             self.assertIn(field, labelled)
 
-    def test_ok_saves_and_a_new_window_shows_the_saved_settings(self):
+    def test_ok_saves_and_a_new_window_has_the_saved_settings(self):
         new = ["C:/Forge, new/é.jar", "C:/matchups", "claude-sonnet-5-5"]
         dialog = self.open_dialog()
         self.fill(dialog, *new)
         self.press(dialog, OK)
-        self.assertEqual(self.shown(), new)
+        self.assertEqual(self.in_use(), new)
         self.assertEqual(self.on_disk(), dict(zip(("forge_jar", "matchup_folder", "model"), new)))
         self.open_window()
-        self.assertEqual(self.shown(), new)
         self.assertEqual(self.fields(self.open_dialog()), new)
 
-    def test_paths_are_saved_as_typed_without_looking_for_them(self):
-        typed = [" C:/no such folder/forge.jar ", "//offline-server/matchups"]  # looking there could freeze the window
-        with mock.patch("os.path.isfile") as isfile, mock.patch("os.path.isdir") as isdir:
+    def test_paths_are_saved_as_typed_and_looked_for_only_after_ok(self):
+        typed = [" C:/no such folder/forge.jar ", "//offline-server/matchups"]  # looking there can take a while
+        with mock.patch.object(desktop_window.matchups, "list_matchups", return_value=[]) as look_there:
             dialog = self.open_dialog()
             self.fill(dialog, *typed, sealed_sim.DEFAULT_MODEL)
+            look_there.assert_not_called()
             self.press(dialog, OK)
-        isfile.assert_not_called()
-        isdir.assert_not_called()
-        self.assertEqual(self.shown()[:2], typed)
+            look_there.assert_called_once()
+        self.assertEqual(self.in_use()[:2], typed)
 
     def test_cancel_changes_nothing(self):
         dialog = self.open_dialog()
         self.fill(dialog, "C:/Forge/forge.jar", "C:/matchups", "claude-sonnet-5-5")
         self.press(dialog, CANCEL)
-        self.assertEqual(self.shown(), ["Not set", "Not set", sealed_sim.DEFAULT_MODEL])
         self.assertEqual(self.saved().allKeys(), [])
 
     def save_old_jar(self):
@@ -141,7 +141,7 @@ class DesktopTest(unittest.TestCase):
         self.open_window()
 
     def check_failed_save(self):
-        old, new = ["C:/old.jar", "Not set", sealed_sim.DEFAULT_MODEL], ["C:/new.jar", "C:/new", "claude-sonnet-5-5"]
+        old, new = ["C:/old.jar", None, None], ["C:/new.jar", "C:/new", "claude-sonnet-5-5"]
         dialog = self.open_dialog()
         self.fill(dialog, *new)
         accepted = mock.Mock()
@@ -149,18 +149,18 @@ class DesktopTest(unittest.TestCase):
         with mock.patch.object(QAccessible, "updateAccessibility") as announce:
             self.press(dialog, OK, closes=False)
         accepted.assert_not_called()
-        self.assertIn("couldn't be saved", dialog.save_error.text())
-        self.assertEqual(announce.call_args.args[0].message(), dialog.save_error.text())
+        self.assertIn("couldn't be saved", dialog.error.text())
+        self.assertEqual(announce.call_args.args[0].message(), dialog.error.text())
         app.processEvents()  # lets the dialog grow for the message
-        self.assertEqual(dialog.save_error.size().expandedTo(dialog.save_error.sizeHint()), dialog.save_error.size())
+        self.assertEqual(dialog.error.size().expandedTo(dialog.error.sizeHint()), dialog.error.size())
         self.assertEqual(self.fields(dialog), new)
-        self.assertEqual(self.shown(), old)
+        self.assertEqual(self.in_use(), old)
         self.press(dialog, CANCEL)
         self.open_window()
-        self.assertEqual(self.shown(), old)
+        self.assertEqual(self.in_use(), old)
         dialog = self.open_dialog()
         self.assertEqual(self.fields(dialog), ["C:/old.jar", "", sealed_sim.DEFAULT_MODEL])
-        self.assertEqual(dialog.save_error.text(), "")
+        self.assertEqual(dialog.error.text(), "")
 
     def test_a_save_that_fails_is_reported_and_undone(self):
         self.save_old_jar()
@@ -189,7 +189,7 @@ class DesktopTest(unittest.TestCase):
         self.press(dialog, OK, closes=False)
         self.settings_class = QSettings
         self.press(dialog, OK)
-        self.assertEqual(self.shown(), ["C:/new.jar", "C:/new", "claude-sonnet-5-5"])
+        self.assertEqual(self.in_use(), ["C:/new.jar", "C:/new", "claude-sonnet-5-5"])
         self.assertEqual(self.on_disk(), {"forge_jar": "C:/new.jar", "matchup_folder": "C:/new",
                                           "model": "claude-sonnet-5-5"})
 
@@ -199,7 +199,6 @@ class DesktopTest(unittest.TestCase):
         dialog.model.setCurrentText("  ")
         self.press(dialog, OK)
         self.assertEqual(self.saved().value("model"), sealed_sim.DEFAULT_MODEL)
-        self.assertEqual(self.window.model.text(), sealed_sim.DEFAULT_MODEL)
 
     def test_a_typed_model_is_not_completed_to_a_longer_one(self):
         dialog = self.open_dialog()
@@ -208,7 +207,7 @@ class DesktopTest(unittest.TestCase):
         dialog.model.lineEdit().clear()
         QTest.keyClicks(dialog.model.lineEdit(), "claude-sonnet-5")
         self.press(dialog, OK)
-        self.assertEqual(self.window.model.text(), "claude-sonnet-5")
+        self.assertEqual(self.saved().value("model"), "claude-sonnet-5")
 
     def test_browse_fills_the_field_and_cancelling_it_keeps_the_text(self):
         dialog = self.open_dialog()
@@ -247,6 +246,7 @@ class DesktopTest(unittest.TestCase):
 
         def run_loop():
             visible.extend(w for w in app.topLevelWidgets() if w.isVisible())
+            app.closeAllWindows()
             return 0
         fake_app = mock.Mock(**{"exec.side_effect": run_loop})
         with mock.patch("PySide6.QtWidgets.QApplication", return_value=fake_app), \
