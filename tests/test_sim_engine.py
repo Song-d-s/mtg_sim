@@ -13,7 +13,7 @@ from unittest import mock
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
 import sealed_sim  # noqa: E402
-from test_sealed_sim import (TempDirTest, fake_forge, forge_games, game_results, setUpModule,  # noqa: E402, F401
+from test_sealed_sim import (TempDirTest, draw, fake_forge, forge_games, game_results, setUpModule,  # noqa: E402, F401
                              tearDownModule, win)
 
 
@@ -37,7 +37,8 @@ class EngineTest(TempDirTest):
 
     def finished(self, pairs=((0, 0),), **options):
         """How many games count as finished. Nothing may start Forge: Popen is refused outside fake_forge."""
-        return sealed_sim.finished_games(self.plan, list(pairs), self.args, **options)
+        stats = sealed_sim.finished_stats(self.plan, list(pairs), self.args, **options)
+        return stats and sum(pair[key] for pair in stats.values() for key in ("me", "opp", "draws", "missing"))
 
 
 class FinishedGamesTest(EngineTest):
@@ -55,6 +56,18 @@ class FinishedGamesTest(EngineTest):
         self.launches.clear()
         self.run_sim()
         self.assertEqual([forge_games(proc.cmd) for proc in self.launches], [1, 2, 2])
+
+    def test_the_logs_say_the_same_as_the_run_that_wrote_them(self):
+        lines = ["Turn: Turn 1 (Ai(1)-x)\nGame Outcome: Turn 6\n" + win(1, 1), win(1, 2), draw(1),
+                 "Turn: Turn 1 (Ai(2)-x)\nGame Outcome: Turn 9\n" + win(1, 1), "Turn: Turn 1 (Ai(2)-x)\n" + draw(1)]
+        self.args.batch = 1
+        pairs = [(0, 0), (0, 1)]
+        played = self.run_sim(lambda proc: lines[len(self.launches) % len(lines)], pairs)
+        self.assertEqual(sealed_sim.finished_stats(self.plan, pairs, self.args), played)
+        self.assertGreater(len(played[0, 0]["tally"]), 3)
+        # A pair without logs has no games.
+        self.assertEqual(sealed_sim.finished_stats(self.plan, pairs, self.args, "goldfish_"),
+                         dict.fromkeys(pairs, sealed_sim.EMPTY_STATS | {"tally": {}}))
 
     def test_more_games_keep_the_finished_batches_and_a_changed_deck_forge_or_batch_does_not(self):
         self.run_sim()

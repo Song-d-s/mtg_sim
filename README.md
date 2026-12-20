@@ -67,7 +67,7 @@ uv run python -m desktop
 
 The **Test** tab of a matchup with decks plays one of your decks against one of theirs (full sim) or against the goldfish, one test at a time, with the number of games and Forges at once that you choose. The draw sim there needs no Forge: it shuffles a deck 10,000 times each on the play and on the draw and shows how often you can cast its spells on curve. It isn't saved.
 
-- **Cancel** stops Forge and keeps every finished batch. **Resume** then plays only the missing games, also after you restart the app.
+- **Cancel** stops Forge and keeps every finished batch. **Resume** then plays only the missing games, also after you restart the app. If the app says that it can't keep the number of games, enter it again after a restart, and for the goldfish set **New match for every game** as it was too.
 - **Start over** deletes the logs of that test's own batches and plays all its games again. Its old result stays until the new one is finished.
 - Closing the app during a test asks first. It then stops Forge, keeps the finished batches and closes.
 - A finished test updates the matchup's results files. Results of your other decks stay in them, unless those decks have changed since.

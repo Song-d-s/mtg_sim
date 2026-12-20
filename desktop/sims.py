@@ -5,6 +5,7 @@ The app plays one pair of decks, or one deck against the goldfish, at a time. It
 files, so each can go on with the other's runs. Anything in the folder may be missing, damaged or edited by hand.
 """
 import contextlib
+import itertools
 import math
 import os
 import re
@@ -46,41 +47,27 @@ class Test(NamedTuple):
         return "goldfish_" if self.mode == "goldfish" else ""
 
 
-class Asked(NamedTuple):
-    """What matchup.json says about a test's last run."""
-    games: int = 0  # 0: nothing
-    new_match: bool = False
-    saved: bool | None = None  # whether both result files have its result. None: nothing tells
-    no_first_player: int = 0  # goldfish games without a logged first player: goldfish.csv has no place for them
-
-
 class State(NamedTuple):
     """What is known about a test that isn't running."""
     test: Test  # with the number of games
     problem: str  # why Forge can't run: a title and a line below it, or ""
     finished: int  # how many of the games are in logs that a run reuses
-    asked: Asked
+    asked: int  # how many games its last run was for, or 0 if nothing tells
     results: dict  # {(my deck, their deck): result} of every pair, or of every deck with their deck 0 for goldfish
+    saved: bool  # whether the result is what the logs say about these games, or about more than these
+    left_out: int  # how many games the goldfish result leaves out because Forge logged no first player, if logs tell
 
     @property
     def result(self):
         return self.results.get((self.test.mine, self.test.theirs))
 
     @property
-    def left_out(self):
-        """How many games the goldfish result leaves out because Forge logged no first player. 0 if nothing tells: the
-        result may be the command line's by now."""
-        known = self.result and games_in(self.result) + self.asked.no_first_player == self.asked.games
-        return self.asked.no_first_player if known else 0
-
-    @property
     def action(self):
         """What a run would do: "run", "resume", or "" if every game is finished and in the result."""
-        tested = games_in(self.result) + self.left_out if self.result else 0
         if self.finished == self.test.games:
-            return "resume" if self.asked.saved is False or tested < self.finished else ""
+            return "" if self.saved else "resume"
         # When all of those are finished, more games were asked for since.
-        before = self.asked.new_match == self.test.new_match and self.asked.games or tested
+        before = self.asked or (games_in(self.result) + self.left_out if self.result else 0)
         return "run" if not self.finished or before and self.finished >= before else "resume"
 
 
@@ -88,21 +75,61 @@ class State(NamedTuple):
 
 def look_up(path, plan, test, forge, cancel):
     """The State of a test, or None if it was cancelled."""
-    asked = asked_before(path, test)
+    asked, new_match = asked_before(path, test)
     if not test.games:
-        test = test._replace(games=asked.games or GAMES[test.mode], new_match=asked.new_match)
-    problem, finished = forge_problem(forge), 0
-    if not problem:
-        with contextlib.suppress(SimError, OSError):  # a run explains it
-            _, call = checked(path, plan, test, forge, cancel)
-            finished = sealed_sim.finished_games(*call, cancel)
-    if cancel.is_set():
-        return None
+        test = test._replace(games=asked or GAMES[test.mode], new_match=new_match)
     try:
         results = read_results(path, plan, test.mode)
     except Exception:  # damaged
         results = {}
-    return State(test, problem, finished, asked, results)
+    state = State(test, forge_problem(forge), 0, asked if new_match == test.new_match else 0, results, False, 0)
+    if not state.problem:
+        with contextlib.suppress(SimError, OSError):  # a run explains it
+            stats = logged(path, plan, test, forge, cancel)
+            state = state._replace(finished=games_in(stats))
+            if state.result and not same_numbers(state.result, stats):  # it may be of more games, or of fewer
+                test = test._replace(games=own_games(path, test, state.result, cancel))
+                stats = logged(path, plan, test, forge, cancel)
+            if state.result and same_numbers(state.result, stats):
+                state = state._replace(saved=test.games >= state.test.games,
+                                       left_out=games_in(stats) - games_in(state.result))
+    return None if cancel.is_set() else state
+
+
+def logged(path, plan, test, forge, cancel):
+    """run_sim's stats of the games that a run of the test would take from the logs. No games once it's cancelled."""
+    _, call = checked(path, plan, test, forge, cancel)
+    stats = sealed_sim.finished_stats(*call, cancel)
+    return stats[test.mine, test.theirs] if stats else sealed_sim.new_stats()
+
+
+def same_numbers(result, stats):
+    """Whether a result from its file has the numbers of run_sim's stats, as far as the file keeps them."""
+    if "me" in result:
+        return all(result[key] == stats[key] for key in sealed_sim.EMPTY_STATS)
+    kept = Counter()
+    for (side, won, turn), games in stats["tally"].items():
+        if side:
+            kept[side, won, turn if won else None] += games
+    return kept == goldfish_stats(result)["tally"]
+
+
+def own_games(path, test, result, cancel):
+    """How many games a result is of, but at least 1. goldfish.csv doesn't count those with no logged first player, so
+    this counts the games in the logs, from the first one on, until they have all of the result's."""
+    games, left = 0, games_in(result)
+    with contextlib.suppress(FileNotFoundError):
+        for number in itertools.count(1):
+            if cancel.is_set():
+                break
+            file = path / "logs" / f"{test.name}_b{number:03d}.log"
+            check_log(path, file)
+            found = sealed_sim.parse_games(file.read_text(encoding="utf-8", errors="replace"))
+            counted = len(found) if test.mode == "sim" else sum(game["first"] in (1, 2) for game in found)
+            if counted > left:
+                break
+            games, left = games + len(found), left - counted
+    return max(games, 1)
 
 
 def forge_problem(forge):
@@ -131,22 +158,17 @@ def engine_call(path, plan, test, forge):
 
 
 def asked_before(path, test):
-    """The test's Asked."""
+    """(games, whether each is a new match) of the test's last run, or (0, False)."""
     try:
         asked = matchups.read_own(path / "matchup.json")["tests"][test.name]
         games, new_match = asked["games"], asked["new_match"]
     except (KeyError, TypeError):
-        return Asked()
-    if type(games) is not int or not 0 < games <= MAX_GAMES:
-        return Asked()
-    saved, left_out = asked.get("saved"), asked.get("no_first_player")
-    return Asked(games, new_match is True, saved if type(saved) is bool else None,
-                 left_out if saved is True and type(left_out) is int and 0 < left_out <= games else 0)
+        return 0, False
+    return (games, new_match is True) if type(games) is int and 0 < games <= MAX_GAMES else (0, False)
 
 
-def save_asked(path, test, **result):
-    """Keep the number of games in matchup.json, and what Asked has about the result. False if it can't be saved. If it's
-    damaged or a link, it stays as it is."""
+def save_asked(path, test):
+    """Keep the number of games in matchup.json. False if it can't be saved: damaged or a link, it stays as it is."""
     file = path / "matchup.json"
     with contextlib.suppress(OSError, ValueError, TypeError, AttributeError):
         saved = {}
@@ -154,7 +176,7 @@ def save_asked(path, test, **result):
             return False
         with contextlib.suppress(FileNotFoundError):
             saved = matchups.read_json(file)
-        tests = saved.get("tests", {}) | {test.name: {"games": test.games, "new_match": test.new_match, **result}}
+        tests = saved.get("tests", {}) | {test.name: {"games": test.games, "new_match": test.new_match}}
         matchups.save_setup(path, **saved | {"tests": tests})
         return True
     return False
@@ -255,18 +277,16 @@ def run(path, plan, test, forge, start_over, cancel, progress):
         return False
     if test.mode == "goldfish":
         put_goldfish(path)
-    kept = False
 
     def keep():
-        nonlocal kept
-        kept = save_asked(path, test, saved=False)
-        if not kept:
+        if not save_asked(path, test):
             progress("not kept", None)
     if not start_over:
         keep()
-    finished = 0 if start_over else sealed_sim.finished_games(*call, cancel)
+    stats = None if start_over else sealed_sim.finished_stats(*call, cancel)
     if cancel.is_set():
         return False
+    finished = games_in(stats[test.mine, test.theirs]) if stats else 0
     progress("checking", (finished, 0))
 
     def ready():
@@ -295,12 +315,6 @@ def run(path, plan, test, forge, start_over, cancel, progress):
         save_result(path, plan, test, stats)
     except OSError as error:
         raise SimError("Every game is finished and kept, but the result couldn't be saved.\n" + matchups.explain(error))
-    if kept:
-        more = {}
-        if test.mode == "goldfish":
-            tally = stats[test.mine, test.theirs]["tally"]
-            more["no_first_player"] = sum(count for (side, *_), count in tally.items() if side is None)
-        save_asked(path, test, saved=True, **more)
     return True
 
 
@@ -367,7 +381,7 @@ def remove_logs(path, test, cancel):
     batch = re.compile(rf"{test.name}_b(\d{{3}}|[1-9]\d{{3,}})\.log")  # the names plan_batches gives
     try:
         with contextlib.suppress(FileNotFoundError):
-            for file in sorted((path / "logs").iterdir()):
+            for file in (path / "logs").iterdir():
                 if cancel.is_set():
                     return
                 if batch.fullmatch(file.name) and file.is_file(follow_symlinks=False):
@@ -390,7 +404,7 @@ def save_result(path, plan, test, stats):
             sealed_sim.goldfish_report(sealed_sim.goldfish_plan(plan), earlier | stats, Path(folder))
         else:
             sealed_sim.report(plan, earlier | stats, Path(folder))
-        for name in matchups.RESULTS[test.mode]:
+        for name in reversed(matchups.RESULTS[test.mode]):  # the .csv last: look_up takes it as a sign of both
             matchups.replace_file(path / name, (Path(folder) / name).read_bytes())
 
 

@@ -490,10 +490,11 @@ class SimTab(QWidget):
             self.settings_button = QPushButton("Open settings")
             self.settings_button.clicked.connect(self.open_settings)
             parts.append(column(look.NoticeLabel(problem, wordWrap=True), line(self.settings_button), spacing=10))
-        if not self.kept:
+        if not self.kept:  # a goldfish run's logs are found again only with both choices
+            both = " and set New match for every game as it was" if self.mode() == "goldfish" else ""
             parts.append(look.NoticeLabel(
                 f"{NOT_KEPT}\nmatchup.json in {self.path.name} can't be saved. After a restart, or after you choose "
-                "another test, enter the same number again to go on with this one.", wordWrap=True))
+                f"another test, enter the same number again{both} to go on with this one.", wordWrap=True))
         return parts + (self.error_parts() if self.error != problem else [])
 
     def title(self):
@@ -554,8 +555,8 @@ class SimTab(QWidget):
     def stopped_parts(self, kind, state, has_result):
         games = f"{state.finished:,} of {state.test.games:,} games"
         if state.finished == state.test.games and has_result:
-            title, text = "", (f"All {state.finished:,} games are finished, but the result below may be an earlier one. "
-                               "Resume makes theirs.")
+            title, text = "", (f"All {state.finished:,} games are finished, but the result below isn't from these "
+                               "games. Resume makes theirs.")
         elif state.finished == state.test.games:
             title, text = "no result yet", f"All {state.finished:,} games are finished. Resume makes their result."
         elif has_result or state.action == "run":  # it has one, so this isn't all there is

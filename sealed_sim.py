@@ -832,21 +832,45 @@ def plan_batches(plan, pairs, args, log_prefix, cancel=None):
     return jobs, probes
 
 
-def finished_games(plan, pairs, args, log_prefix="", cancel=None):
-    """How many of the games run_sim would play it can take from earlier logs. Never starts Forge.
+def new_stats():
+    """A pair's stats before any game. tally counts the games by (my side, whether I won, rounds)."""
+    return dict(EMPTY_STATS, tally=Counter())
 
-    Setting the cancel event stops the count: then it's None.
+
+def add_batch(s, job, wins, draws, games):
+    """Add a batch to its pair's stats. wins, draws and games are what parse_log and parse_games found in its log."""
+    me_seat = job["me_seat"]
+    s["me"] += wins[me_seat]
+    s["opp"] += wins[3 - me_seat]
+    s["draws"] += draws
+    s["missing"] += max(0, job["games"] - wins[1] - wins[2] - draws)
+    # Forge, not the seat order, picks who plays first: read it from each game.
+    for g in games:
+        side = None
+        if g["first"] in (1, 2):
+            side = "on_play" if g["first"] == me_seat else "on_draw"
+        s["tally"][(side, g["winner"] == me_seat, g["rounds"])] += 1
+        if side and g["winner"] in (1, 2):
+            s[side + "_games"] += 1
+            s[side + "_wins"] += g["winner"] == me_seat
+
+
+def finished_stats(plan, pairs, args, log_prefix="", cancel=None):
+    """run_sim's stats of only the games it can take from earlier logs, for every pair. Never starts Forge.
+
+    Setting the cancel event stops it: then it returns None.
     """
     base_cmd, _ = forge_command(args.forge, args.java_mem)
     cancel = cancel or threading.Event()
-    deck_dir, games = Path(args.out) / "decks", 0
+    deck_dir, stats = Path(args.out) / "decks", {pair: new_stats() for pair in pairs}
     for job in plan_batches(plan, pairs, args, log_prefix, cancel)[0]:
         if cancel.is_set():
             break
         fingerprint = batch_fingerprint(batch_command(job, base_cmd, deck_dir, args), deck_dir, job)
-        if finished_log(job, fingerprint) is not None:
-            games += job["games"]
-    return None if cancel.is_set() else games
+        text = finished_log(job, fingerprint)
+        if text is not None:
+            add_batch(stats[job["i"], job["j"]], job, *parse_log(text), parse_games(text))
+    return None if cancel.is_set() else stats
 
 
 def run_sim(plan, pairs, args, progress=None, cancel=None, log_prefix="", ready=None):
@@ -916,21 +940,7 @@ def run_sim(plan, pairs, args, progress=None, cancel=None, log_prefix="", ready=
             stats = {}
             done_games, played_games, started = 0, 0, time.time()
             for job, wins, draws, secs, cached, games in finished(jobs, args):
-                s = stats.setdefault((job["i"], job["j"]), dict(EMPTY_STATS, tally=Counter()))
-                me_seat = job["me_seat"]
-                s["me"] += wins[me_seat]
-                s["opp"] += wins[3 - me_seat]
-                s["draws"] += draws
-                s["missing"] += max(0, job["games"] - wins[1] - wins[2] - draws)
-                # Forge, not the seat order, picks who plays first: read it from each game.
-                for g in games:
-                    side = None
-                    if g["first"] in (1, 2):
-                        side = "on_play" if g["first"] == me_seat else "on_draw"
-                    s["tally"][(side, g["winner"] == me_seat, g["rounds"])] += 1
-                    if side and g["winner"] in (1, 2):
-                        s[side + "_games"] += 1
-                        s[side + "_wins"] += g["winner"] == me_seat
+                add_batch(stats.setdefault((job["i"], job["j"]), new_stats()), job, wins, draws, games)
                 done_games += job["games"]
                 if not cached:
                     played_games += job["games"]

@@ -460,8 +460,9 @@ class ResumeTest(SimScreens):
         games = forge_games(proc.cmd)
         if self.script:
             return self.script(proc)
-        if self.hold is not None and games > 1 and sum(p is not proc and forge_games(p.cmd) > 1
-                                                       for p in self.launches) >= self.hold:
+        # A batch can be one game too, so the test game is the one that was launched first.
+        if self.hold is not None and proc is not self.launches[0] and sum(p is not proc
+                                                                          for p in self.launches[1:]) >= self.hold:
             return runs_until_killed(proc)
         return "".join(win(number) for number in range(1, games + 1))
 
@@ -565,6 +566,55 @@ class ResumeTest(SimScreens):
         self.end()
         self.assertEqual((notices(), self.buttons(tab)), ([], ["Start over"]))
 
+    def test_goldfish_games_can_be_found_again_without_matchup_json(self):
+        tab = self.open_tab()
+        (self.path / "matchup.json").write_text("{", encoding="utf-8")
+        self.choose(tab, "goldfish", games=5)
+        tab.new_match.click()
+        tab.workers.setValue(1)
+        self.hold = 2
+        self.launches.clear()
+        self.settle()
+        tab.run_button.click()  # its batches are single games, as the test game
+        self.wait(lambda: self.window.testing.done == 2)
+        tab.cancel_button.click()
+        self.end()
+        notice = ("The number of games can't be kept\nmatchup.json in Week 6 can't be saved. After a restart, or after you "
+                  "choose another test, enter the same number again and set New match for every game as it was to go on with "
+                  "this one.")
+        self.assertEqual([label.text() for label in tab.view.findChildren(look.NoticeLabel)], [notice])
+        self.window.close()
+        self.open()
+        tab = self.open_tests()
+        self.choose(tab, "goldfish", games=5)
+        self.assertEqual(self.buttons(tab), ["Run goldfish"])  # with only one of the two
+        tab.new_match.click()
+        self.settle()
+        self.assertEqual(self.buttons(tab), ["Resume", "Start over"])
+        self.assertIn("Stopped at 2 of 5 games. Finished games are kept.", self.shown())
+
+    def test_goldfish_games_without_a_first_player_are_named(self):
+        def script(proc):
+            lines = "Turn: Turn 1 (Ai(1)-x)\nGame Outcome: Turn 6\n"
+            return "".join((lines if number > 1 else "") + win(number) for number in range(1, forge_games(proc.cmd) + 1))
+        tab, self.script = self.open_tab(), script
+        for games, title in ((50, "Goldfish, 49 games against 40 Plains, 1 game with no logged first player left out"),
+                             (100, "Goldfish, 98 games against 40 Plains, 2 games with no logged first player left out")):
+            self.choose(tab, "goldfish", games=games)
+            self.press(tab.run_button)
+            self.end()
+            self.assertEqual((self.shown()[1], self.buttons(tab)), (title, ["Start over"]))
+        tab.games.setValue(50)
+        self.settle()
+        self.assertEqual((self.shown()[1], self.buttons(tab)), (title, ["Start over"]))
+        # A result that isn't from these logs: nothing tells how many it leaves out.
+        self.add_results(self.path, {(0, 0): {"tally": {("on_play", True, 5): 2, (None, True, 6): 1}}}, goldfish=True)
+        tab.look_up()
+        self.settle()
+        self.assertEqual(self.shown()[1:3], ["All 50 games are finished, but the result below isn't from these games. Resume "
+                                             "makes theirs.", "Goldfish, 2 games against 40 Plains"])
+        self.assertEqual(self.buttons(tab), ["Resume", "Start over"])
+
     def test_a_result_that_could_not_be_saved_is_made_by_resume_also_beside_an_older_one(self):
         tab, real = self.open_tab(), matchups.replace_file
 
@@ -572,9 +622,10 @@ class ResumeTest(SimScreens):
             if file.name == "results.txt":
                 raise PermissionError(13, "Permission denied", str(file))
             real(file, data)
-        self.choose(tab, games=200)
+        self.choose(tab, games=50)
         self.press(tab.run_button)
         self.end()
+        self.script = lambda proc: "".join(win(number, 2) for number in range(1, forge_games(proc.cmd) + 1))
         with mock.patch.object(matchups, "replace_file", replace_file):
             self.press(tab.start_over_button)
             self.end()
@@ -582,13 +633,13 @@ class ResumeTest(SimScreens):
         self.window.close()
         self.open()
         tab = self.open_tests()
-        self.assertEqual(self.shown()[:3], [PAIR, "All 200 games are finished, but the result below may be an earlier one. "
-                                                  "Resume makes theirs.", "Full sim, 200 games"])
+        self.assertEqual(self.shown()[:4], [PAIR, "All 50 games are finished, but the result below isn't from these games. "
+                                                  "Resume makes theirs.", "Full sim, 50 games", "100.0%"])
         self.assertEqual(self.buttons(tab), ["Resume", "Start over"])
         self.press(tab.run_button)
         self.end()
         self.assertEqual([forge_games(proc.cmd) for proc in self.launches], [1])
-        self.assertEqual(self.buttons(tab), ["Start over"])
+        self.assertEqual((self.shown()[2], self.buttons(tab)), ("0.0%", ["Start over"]))
 
     def test_goldfish_games_without_a_first_player_need_no_resume(self):
         tab = self.open_tab()
@@ -861,21 +912,6 @@ class GoldfishTest(SimScreens):
                          ["31", "30", "1", "8", "8"])
         self.choose(tab, mine=1)
         self.assertIn("Not run yet", self.shown())
-
-    def test_games_without_a_first_player_are_named_where_the_app_knows_them(self):
-        tab = self.open_tab()
-        for count, left_out in ((1, "1 game"), (2, "2 games")):
-            self.choose(tab, "goldfish", games=3 + count)
-            self.start(tab)
-            rounds = {("on_play", True, 5): 2, ("on_draw", True, 7): 1, (None, True, 6): count}
-            self.sim.finish({"tally": rounds})
-            self.end()
-            self.assertEqual(self.shown()[1], f"Goldfish, 3 games against 40 Plains, {left_out} with no logged first player "
-                                              "left out")
-        self.add_results(self.path, {(0, 0): {"tally": {("on_play", True, 5): 2, (None, True, 6): 1}}}, goldfish=True)
-        self.window.page.back_button.click()
-        self.choose(self.open_tests(), "goldfish")  # the command line's result: its file doesn't have that number
-        self.assertEqual(self.shown()[1], "Goldfish, 2 games against 40 Plains")
 
     def test_a_side_without_wins_has_no_chart(self):
         self.path = self.built()
