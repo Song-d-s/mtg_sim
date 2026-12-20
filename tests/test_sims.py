@@ -3,10 +3,12 @@ Python, in throwaway folders. Forge is always a fake."""
 import csv
 import io
 import json
+import os
 import shutil
 import sys
 import threading
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -68,11 +70,13 @@ class SimsTest(MatchupsTest):
         return sims.look_up(self.path, self.plan, test, str(self.forge), cancel or threading.Event())
 
     def command_line(self, pairs, goldfish=False):
-        """What the command line leaves for these stats: its result files, dated after the decks."""
+        """What the command line leaves for these stats: its result files, dated after the decks and the logs."""
         with mock.patch("sys.stdout", new_callable=io.StringIO):
             (sealed_sim.goldfish_report if goldfish else sealed_sim.report)(self.plan, pairs, self.path)
         for file in self.path.glob("goldfish.*" if goldfish else "results.*"):
             self.at(file, 2026, 12, 2)
+        for log in self.path.glob("logs/*"):
+            self.at(log, 2026, 12, 1)
 
     def run_command(self, *command):
         """Run sim or goldfish on the command line, with the same fake Forge."""
@@ -457,6 +461,7 @@ class CancelledEarlyTest(SimsTest):
             return args[0] if args[0].name >= "goldfish_m1_o1_b006.log" else Path()
         for test, owner, name, log in ((self.TEST, Path, "lstat", lambda args: args[0]),
                                        (self.TEST, sealed_sim, "finished_log", lambda args: args[0]["log"]),
+                                       (self.TEST, Path, "stat", lambda args: args[0]),
                                        (self.TEST._replace(games=5), Path, "lstat", beyond)):
             cancel = threading.Event()
             patch, calls = self.cancels(owner, name, log, cancel)
@@ -740,6 +745,68 @@ class ResumeTest(SimsTest):
                     self.assertEqual([forge_games(proc.cmd) for proc in self.launches], [1])  # the test game
                     self.assertEqual([self.text(name) for name in names], new)
                     self.assertEqual(self.look_up(test._replace(games=0)).action, "")
+
+    def test_a_game_that_goldfish_csv_does_not_count_is_not_lost_with_its_save(self):
+        """The .csv says the same with and without a draw with no logged first player. Only its time tells."""
+        for games in (2, 3):
+            with self.subTest(games):
+                test = Test("goldfish", 0, games=games, new_match=True)
+                self.run_test(test._replace(games=games - 1), start_over=True)
+                before = [self.text(name) for name in matchups.RESULTS["goldfish"]]
+                with self.unwritable("goldfish.txt"), self.assertRaises(SimError):
+                    self.run_test(test, lambda proc: draw(1))
+                self.assertEqual([self.text(name) for name in matchups.RESULTS["goldfish"]], before)
+                for _ in range(2):  # it stays so until the result is saved
+                    state = self.look_up(Test("goldfish", 0))
+                    self.assertEqual((state.finished, state.test.games, state.action, state.left_out),
+                                     (games, games, "resume", 0))
+                # The old result is still the right one for the games it has, and for fewer.
+                self.assertEqual([self.look_up(test._replace(games=fewer)).action for fewer in range(1, games)],
+                                 [""] * (games - 1))
+                self.assertTrue(self.run_test(test))
+                self.assertEqual(len(self.launches), 1)  # the test game
+                self.assertIn("on neither side: 1 games with no logged first player", self.text("goldfish.txt"))
+                state = self.look_up(Test("goldfish", 0))
+                self.assertEqual((state.finished, state.action, state.left_out), (games, "", 1))
+
+    def test_a_result_older_than_one_of_its_logs_is_made_again_once(self):
+        saved = int(datetime(2026, 12, 2).timestamp()) * 10 ** 9
+        for test, batches in ((self.TEST, 4), (Test("goldfish", 0, games=200), 4), (Test("goldfish", 1, games=1), 1)):
+            result = self.path / matchups.RESULTS[test.mode][0]
+            logs = [self.path / "logs" / f"{test.name}_b{number:03d}.log" for number in range(1, batches + 1)]
+            for newer in (None, *logs):
+                with self.subTest(test.mode, newer=newer and newer.name):
+                    self.run_test(test)
+                    for file in (result, *logs):
+                        os.utime(file, ns=(saved, saved + 100 * (file == newer)))  # 100 is the least that NTFS keeps
+                    for games in (test.games, min(test.games, 50)):  # also if it's of more games than are asked for
+                        self.assertEqual(self.look_up(test._replace(games=games)).action, "resume" if newer else "")
+                    self.assertTrue(self.run_test(test))
+                    self.assertEqual([forge_games(proc.cmd) for proc in self.launches], [1])
+                    self.assertEqual(self.look_up(test).action, "")
+
+    def test_a_log_after_the_results_own_games_does_not_make_it_older(self):
+        for test in (self.TEST, Test("goldfish", 0, games=200, workers=1)):
+            with self.subTest(test.mode):
+                self.cancel.clear()
+                self.run_test(test)
+                self.assertFalse(self.run_test(test._replace(games=400), self.stop_after(1)))
+                self.assertEqual([self.look_up(test._replace(games=games)).action for games in (50, 200, 400)],
+                                 ["", "", "resume"])
+
+    def test_a_file_that_disappears_while_it_is_compared_is_no_error(self):
+        self.run_test(self.TEST)
+        files, real = self.files(), sims.logged
+        for name in ("results.csv", "logs/m1_o2_b001.log", "logs/m1_o2_b004.log"):
+            def logged(*args):
+                stats = real(*args)
+                (self.path / name).unlink(missing_ok=True)
+                return stats
+            with self.subTest(name), mock.patch.object(sims, "logged", logged):
+                state = self.look_up(self.TEST)
+                self.assertEqual((state.finished, state.action), (200, "resume"))
+            self.assertTrue(self.run_test(self.TEST))
+            self.assertEqual(self.files().keys(), files.keys())
 
     def lost(self, proc):
         """A Forge whose seat 2 wins every game, in round 9."""
@@ -1058,7 +1125,7 @@ class DrawSimTest(SimsTest):
 class TimeTextTest(unittest.TestCase):
     def test_the_time_left_reads_like_the_design(self):
         for seconds, text in ((1, "less than a minute left"), (45, "about 1 minute left"), (60, "about 1 minute left"),
-                              (720, "about 12 minutes left"), (3599, "about 1 hour left"), 
+                              (720, "about 12 minutes left"), (3599, "about 1 hour left"),
                                (5400, "about 1 hour and 30 minutes left"),
                               (7260, "about 2 hours and 1 minute left")):
             self.assertEqual(sims.time_left(seconds), text)

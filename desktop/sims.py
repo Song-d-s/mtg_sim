@@ -87,12 +87,11 @@ def look_up(path, plan, test, forge, cancel):
         with contextlib.suppress(SimError, OSError):  # a run explains it
             stats = logged(path, plan, test, forge, cancel)
             state = state._replace(finished=games_in(stats))
-            if state.result and not same_numbers(state.result, stats):  # it may be of more games, or of fewer
-                test = test._replace(games=own_games(path, test, state.result, cancel))
-                stats = logged(path, plan, test, forge, cancel)
-            if state.result and same_numbers(state.result, stats):
-                state = state._replace(saved=test.games >= state.test.games,
-                                       left_out=games_in(stats) - games_in(state.result))
+            if state.result and (games := own_games(path, test, state.result, cancel)):
+                if games != test.games:
+                    stats = logged(path, plan, test._replace(games=games), forge, cancel)
+                if same_numbers(state.result, stats):
+                    state = state._replace(saved=games >= test.games, left_out=games_in(stats) - games_in(state.result))
     return None if cancel.is_set() else state
 
 
@@ -115,10 +114,12 @@ def same_numbers(result, stats):
 
 
 def own_games(path, test, result, cancel):
-    """How many games a result is of, but at least 1. goldfish.csv doesn't count those with no logged first player, so
-    this counts the games in the logs, from the first one on, until they have all of the result's."""
+    """How many games a result is of, or 0 if the logs don't tell. goldfish.csv doesn't count those with no logged first
+    player, so this counts the games in the logs, from the first one on, until they have all of the result's. A log that
+    is newer than the .csv isn't in it: the .csv is replaced after the last game, unless it couldn't be saved."""
     games, left = 0, games_in(result)
     with contextlib.suppress(FileNotFoundError):
+        saved = (path / matchups.RESULTS[test.mode][0]).stat().st_mtime_ns
         for number in itertools.count(1):
             if cancel.is_set():
                 break
@@ -126,10 +127,10 @@ def own_games(path, test, result, cancel):
             check_log(path, file)
             found = sealed_sim.parse_games(file.read_text(encoding="utf-8", errors="replace"))
             counted = len(found) if test.mode == "sim" else sum(game["first"] in (1, 2) for game in found)
-            if counted > left:
+            if counted > left or file.stat().st_mtime_ns > saved:
                 break
             games, left = games + len(found), left - counted
-    return max(games, 1)
+    return games
 
 
 def forge_problem(forge):
