@@ -1,4 +1,5 @@
 """The chat with Claude on a matchup's page, and the requests it makes."""
+import contextlib
 import math
 
 from PySide6.QtCore import QObject, QSize, Qt, Signal
@@ -12,6 +13,7 @@ from desktop.matchup_page import Task, has_key, heading, key_notice
 from sealed_sim import SimError
 
 HINT = "Ask why a card is in or out, how a deck wins, how to play it, or what to bring in after game 1."
+NOT_SAVED = "This reply isn't saved"
 MARKDOWN = QTextDocument.MarkdownFeature.MarkdownDialectGitHub | QTextDocument.MarkdownFeature.MarkdownNoHTML
 
 
@@ -20,38 +22,57 @@ class Chat(QObject):
     page that opens next knows about it, so nothing is asked and paid for twice."""
     changed = Signal()
 
-    def __init__(self, path, messages, new_settings):
+    def __init__(self, path, new_settings):
         super().__init__()
-        self.path, self.messages, self.new_settings = path, messages, new_settings
-        self.saved = True  # whether chat.json has all the messages
+        self.path, self.new_settings = path, new_settings
+        self.messages = []
+        self.saved = []  # what the app last read from chat.json or wrote to it: all the messages, or the first ones
+        self.apart = []  # [a question, or a question and its reply] that missed chat.json. Never saved or sent
         self.request = None  # the Task that waits for Claude's reply; only one at a time
         self.error = ""  # why the last question has no reply, or why the last reply isn't saved
+
+    def read(self, error=""):
+        """Go on with the chat in chat.json, if that isn't what the app last saw there. What isn't saved stays apart
+        from it. error is what to show with the new chat if nothing is. SimError if the app can't use the file."""
+        saved = chats.read_chat(self.path)
+        if saved == self.saved:
+            return
+        start = len(self.saved)
+        apart = [[message] for message in self.messages[start:]]
+        if apart and apart[0][0]["role"] == "assistant":
+            apart[0].insert(0, self.messages[start - 1])  # its question
+        self.messages = self.saved = saved
+        self.apart += apart
+        self.error = "" if apart else error
 
     def ask(self, question=""):
         """Send a new question, or without one the last question again."""
         if self.request:
             return
         if question:
-            self.messages.append({"role": "user", "text": question})
-            self.saved = False
+            self.messages = [*self.messages, {"role": "user", "text": question}]
         self.error = ""
         self.request = Task()
         self.request.step.connect(self.question_saved)
         self.request.finished.connect(self.finish)
         model = self.new_settings().value("model", sealed_sim.DEFAULT_MODEL, str)
-        self.request.start(chats.ask, self.path, list(self.messages), model, self.request.step.emit)
+        self.request.start(chats.ask, self.path, self.messages, self.saved, model, self.request.step.emit)
         self.changed.emit()
 
     def question_saved(self):
-        self.saved = True
+        self.saved = self.messages
 
     def finish(self):
         request, self.request = self.request, None
         self.error = request.error
         if not request.error:
             reply, self.error = request.result
-            self.messages.append({"role": "assistant", "text": reply})
-            self.saved = not self.error
+            self.messages = [*self.messages, {"role": "assistant", "text": reply}]
+            if not self.error:
+                self.saved = self.messages
+        if self.error:
+            with contextlib.suppress(SimError):  # the app can't use the file: what it has stays as it is
+                self.read(self.error)
         self.changed.emit()
 
 
@@ -72,14 +93,12 @@ class Chats:
             return ChatPanel(None, problem("The chat is off", str(error)))
 
     def open(self, path):
-        """The matchup's chat as chat.json has it, or the one the app has if that isn't saved yet."""
+        """The matchup's chat as chat.json has it, with what the app has that isn't saved."""
         key = path.resolve()
-        chat = self.chats.get(key)
-        if chat and chat.request:
-            return chat
-        messages = chats.read_chat(path)
-        if not chat or messages != (chat.messages if chat.saved else chat.messages[:len(messages)]):
-            chat = self.chats[key] = Chat(path, messages, self.new_settings)
+        chat = self.chats.get(key) or Chat(path, self.new_settings)
+        if not chat.request:
+            chat.read()
+            self.chats[key] = chat
         return chat
 
 
@@ -168,6 +187,10 @@ def reply_row(text):
     return row
 
 
+def message_row(message):
+    return (question_row if message["role"] == "user" else reply_row)(message["text"])
+
+
 def problem(title, text, button=None):
     """What went wrong, in a red box. Its text can be long and without spaces, like an API error."""
     box = QFrame()
@@ -182,6 +205,26 @@ def problem(title, text, button=None):
     if button:
         below.addWidget(button, 0, Qt.AlignmentFlag.AlignLeft)
     layout.addLayout(below)
+    return box
+
+
+def apart_trouble(messages):
+    """Why messages are apart from the chat, as a title and a text."""
+    if messages[-1]["role"] == "user":
+        return "This question wasn't sent", (f"{chats.CHANGED} To ask the question in the chat above, copy it and send "
+                                             "it. It stays here only until you close the app.")
+    return NOT_SAVED, (f"{chats.CHANGED} So the reply isn't in the chat above. Copy it if you want to keep it: it "
+                       "stays here only until you close the app.")
+
+
+def apart_box(messages):
+    """Messages that have no place in the chat, to read and copy."""
+    box = problem(*apart_trouble(messages))
+    rows = QVBoxLayout(spacing=12)
+    rows.setContentsMargins(14, 12, 14, 0)
+    for message in messages:
+        rows.addWidget(message_row(message))
+    box.layout().addLayout(rows)
     return box
 
 
@@ -206,8 +249,9 @@ class ChatPanel(QFrame):
         self.setProperty("look", "panel")
         self.setMinimumWidth(340)
         self.chat = chat
-        self.shown = 0  # how many of the chat's messages
+        self.shown = []  # the chat's messages that have a row
         self.status = self.newest = None  # what is below the messages, and what was added last
+        self.boxes = []  # below that, the messages apart from the chat
         layout = QVBoxLayout(self, spacing=0)
         layout.setContentsMargins(0, 0, 0, 0)
 
@@ -286,7 +330,7 @@ class ChatPanel(QFrame):
     # The history
 
     def add(self, row):
-        self.rows.insertWidget(self.rows.count() - 1, row)  # above the stretch
+        self.rows.insertWidget(self.rows.count() - 1 - len(self.boxes), row)  # above the boxes and the stretch
         return row
 
     def refresh(self):
@@ -296,16 +340,26 @@ class ChatPanel(QFrame):
         if self.status:
             self.status.hide()
             self.status.deleteLater()  # not now: its button may have been the click that brought us here
-        for message in self.chat.messages[self.shown:]:
-            self.newest = self.add((question_row if message["role"] == "user" else reply_row)(message["text"]))
-        self.shown = len(self.chat.messages)
+        if self.shown != self.chat.messages[:len(self.shown)]:  # chat.json has another chat now
+            while self.rows.count() > 1 + len(self.boxes):
+                row = self.rows.takeAt(0).widget()
+                row.hide()
+                row.deleteLater()
+            self.shown = []
+        for message in self.chat.messages[len(self.shown):]:
+            self.newest = self.add(message_row(message))
+        self.shown = self.chat.messages
         self.status = self.status_row()
         if self.status:
             self.add(self.status)
             for button in self.status.findChildren(QPushButton):
                 QWidget.setTabOrder(self.history, button)
-            if not self.shown or self.chat.messages[-1]["role"] == "user":
+            if self.trouble()[:1] != (NOT_SAVED,):  # that is about the reply above it
                 self.newest = self.status
+        for messages in self.chat.apart[len(self.boxes):]:
+            self.newest = apart_box(messages)
+            self.rows.insertWidget(self.rows.count() - 1, self.newest)
+            self.boxes.append(self.newest)
         if self.follow:
             bar.setValue(bar.maximum())  # scroll() does the rest, unless the new rows happen to be as high as the old
         self.allow_sending()
@@ -320,30 +374,33 @@ class ChatPanel(QFrame):
             layout.addWidget(look.plain_label("Claude is replying", "secondary"))
             layout.addWidget(QProgressBar(maximum=0, accessibleName="Claude is replying"))
             return row
-        if not chat.messages:
-            return look.plain_label(HINT, "secondary")
-        if chat.messages[-1]["role"] == "user":
+        trouble, button = self.trouble(), None
+        if not trouble:
+            return None if chat.messages else look.plain_label(HINT, "secondary")
+        if chat.messages and chat.messages[-1]["role"] == "user":
             button = QPushButton("Try again", enabled=has_key())
             button.clicked.connect(lambda: self.ask())
-            return problem(*self.trouble(), button)
-        return problem(*self.trouble()) if chat.error else None
+        return problem(*trouble, button)
 
     def trouble(self):
-        """What went wrong, as a title and a text."""
-        if self.chat.messages[-1]["role"] == "user":
-            return "No reply", self.chat.error
-        return "This reply isn't saved", (f"{self.chat.error}\nThe app tries to save it again with your next question. "
-                                          "Copy the reply if you want to keep it.")
+        """What went wrong, as a title and a text, or () if the chat has nothing without a reply or not saved."""
+        chat = self.chat
+        asked = bool(chat.messages) and chat.messages[-1]["role"] == "user"
+        if chat.messages != chat.saved and not asked:
+            return NOT_SAVED, (f"{chat.error}\nThe app tries to save it again with your next question. Copy the reply "
+                               "if you want to keep it.")
+        return ("No reply", chat.error) if asked or chat.error else ()
 
     def show_news(self):
         """Show what changed in the chat, and have a screen reader say it."""
+        boxes = len(self.boxes)
         self.refresh()
         if self.chat.request:
             look.announce(self.history, "Claude is replying")
             return
-        said = self.trouble() if self.status else ()
-        if self.chat.messages[-1]["role"] == "assistant":
-            said = (f"Claude replied: {self.newest.findChild(Message).toPlainText()}", *said)
+        said = apart_trouble(self.chat.apart[-1]) if len(self.boxes) > boxes else self.trouble()
+        if said[:1] in ((), (NOT_SAVED,)):
+            said = (f"Claude replied: {self.newest.findChildren(Message)[-1].toPlainText()}", *said)
         look.announce(self.history, "\n".join(said))
 
     def stop_following(self):

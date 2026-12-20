@@ -13,7 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_desktop_matchups as screens  # noqa: E402  (first: it skips without PySide6, and sets Qt to offscreen)
-from test_chats import FAKE_KEY, NEXT, QUESTION, REPLY, make_matchup  # noqa: E402
+from test_chats import CHANGED, FAKE_KEY, NEXT, QUESTION, REPLY, make_matchup  # noqa: E402
 from test_desktop_look import contrast, rgb  # noqa: E402
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt  # noqa: E402
@@ -29,6 +29,10 @@ Key = Qt.Key
 setUpModule = screens.setUpModule
 HINT = "Ask why a card is in or out, how a deck wins, how to play it, or what to bring in after game 1."
 UNSAVED = "\nThe app tries to save it again with your next question. Copy the reply if you want to keep it."
+LOST_REPLY = ["This reply isn't saved", f"{CHANGED} So the reply isn't in the chat above. Copy it if you want to keep "
+                                        "it: it stays here only until you close the app."]
+NOT_SENT = ["This question wasn't sent", f"{CHANGED} To ask the question in the chat above, copy it and send it. It "
+                                         "stays here only until you close the app."]
 
 
 class FakeClaude:
@@ -105,13 +109,12 @@ class ChatTest(screens.ScreensTest):
     def shown(self):
         """What the history says from top to bottom: messages, other texts, and buttons."""
         self.settle()
-        found = []
-        for widget in self.chat.history.widget().findChildren(QWidget):
-            if widget.isVisible() and isinstance(widget, chat_panel.Message):
-                found.append(widget.toPlainText())
-            elif widget.isVisible() and isinstance(widget, (QLabel, QPushButton)) and widget.text():
-                found.append(widget.text())
-        return found
+        found, history = [], self.chat.history.widget()
+        for widget in history.findChildren(QWidget):
+            if widget.isVisible() and isinstance(widget, (chat_panel.Message, QLabel, QPushButton)):
+                text = widget.toPlainText() if isinstance(widget, chat_panel.Message) else widget.text()
+                found += [(widget.mapTo(history, QPoint(0, 0)).y(), text)] if text else []
+        return [text for _, text in sorted(found, key=lambda place: place[0])]
 
     def message(self, which=-1):
         return [m for m in self.chat.history.widget().findChildren(chat_panel.Message) if m.isVisible()][which]
@@ -290,6 +293,32 @@ class TalkTest(ChatTest):
         self.assertEqual(self.shown()[1:], ["No reply", "Something unexpected went wrong (ValueError).", "Try again"])
         self.assertNotIn(FAKE_KEY, "".join(self.announced()))
 
+    def test_a_key_from_anywhere_is_never_shown_sent_or_saved(self):
+        path = self.matchup({"role": "user", "text": f"Old {FAKE_KEY}?"}, REPLY)
+        plan = json.loads((path / "plan.json").read_bytes())
+        plan["mine"][0]["sideboard_notes"] = f"Notes {FAKE_KEY}."
+        (path / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        self.path = path
+        self.open()
+        self.open_row()
+        self.ask("One?")
+        self.answer(f"Reply {FAKE_KEY}.")
+        self.ask("Two?")
+        self.answer(SimError("Claude API error 400: " + json.dumps({"error": {"message": f"Bad {FAKE_KEY}."}})))
+        shown = ["Old [removed]?", "Claude", "It's cheap removal.", "One?", "Claude", "Reply [removed].", "Two?",
+                 "No reply", "Claude API error 400: Bad [removed].", "Try again"]
+        self.assertEqual(self.shown(), shown)
+        self.window.close()
+        self.open()
+        self.open_row()
+        self.assertEqual(self.shown(), shown[:8] + shown[9:])
+        self.button().click()
+        self.wait(lambda: len(self.claude.requests) > 2)
+        self.assertIn("Notes [removed].", self.claude.requests[2]["system"][0]["text"])
+        for text in (json.dumps(self.claude.requests), (path / "chat.json").read_text(encoding="utf-8"),
+                     *self.announced()):
+            self.assertNotIn(FAKE_KEY, text)
+
     def test_a_key_typed_into_a_question_goes_nowhere(self):
         self.open_chat()
         self.ask(f"Is {FAKE_KEY} right?")
@@ -424,6 +453,103 @@ class KeptTest(ChatTest):
             self.back()
             self.assertEqual(self.shown(), [HINT])
 
+    def test_moving_chat_json_away_during_a_request_starts_a_new_chat_and_keeps_the_reply(self):
+        self.open_chat(QUESTION, REPLY)
+        self.ask("Why?")
+        self.window.page.back_button.click()
+        (self.path / "chat.json").rename(self.path / "old.json")
+        self.answer("Because.")
+        self.assertFalse((self.path / "chat.json").exists())
+        self.open_row()
+        apart = [*LOST_REPLY, "Why?", "Claude", "Because."]
+        self.assertEqual(self.shown(), [HINT, *apart])
+        self.ask("New?")
+        self.assertEqual(self.shown(), ["New?", "Claude is replying", *apart])
+        self.answer("Yes.")
+        self.assertEqual(self.claude.asked()[1:], [["New?"]])
+        self.assertEqual([message["text"] for message in self.saved(self.path)], ["New?", "Yes."])
+        self.back()
+        self.assertEqual(self.shown(), ["New?", "Claude", "Yes.", *apart])
+        self.window.close()
+        self.open()
+        self.open_row()
+        self.assertEqual(self.shown(), ["New?", "Claude", "Yes."])
+
+    def test_moving_chat_json_away_after_a_reply_was_not_saved_starts_a_new_chat(self):
+        self.open_chat()
+        self.ask("Why?")
+        full = self.full_disk()
+        self.answer("Because.")
+        full.stop()
+        (self.path / "chat.json").rename(self.path / "old.json")
+        self.back()
+        self.assertEqual(self.shown(), [HINT, *LOST_REPLY, "Why?", "Claude", "Because."])
+        self.ask("New?")
+        self.assertEqual(self.claude.asked()[1:], [["New?"]])
+        self.assertEqual(self.saved(self.path), [{"role": "user", "text": "New?"}])
+
+    def test_a_reply_stays_when_another_window_went_on_with_the_chat(self):
+        self.open_chat()
+        self.ask("Why?")
+        self.window.page.back_button.click()
+        others = [{"role": "user", "text": "Why?"}, NEXT]
+        self.save(self.path, *others)
+        self.answer("Because.")
+        for _ in range(2):
+            self.open_row()
+            self.assertEqual(self.shown(), ["Why?", NEXT["text"], "No reply", "Try again", *LOST_REPLY, "Why?",
+                                            "Claude", "Because."])
+            self.window.page.back_button.click()
+        self.assertEqual((self.saved(self.path), self.claude.asked()), (others, [["Why?"]]))
+        self.open_row()
+        self.button().click()
+        self.wait(lambda: len(self.claude.requests) > 1)
+        self.answer("Pacifism.")
+        self.assertEqual(self.claude.asked()[1:], [["Why?", NEXT["text"]]])
+        self.assertEqual(self.saved(self.path), [*others, {"role": "assistant", "text": "Pacifism."}])
+
+    def test_an_open_page_changes_to_the_files_chat_and_says_so(self):
+        self.open_chat(QUESTION, REPLY)
+        self.ask("Why?")
+        self.save(self.path, NEXT)
+        self.answer("Because.")
+        shown = [NEXT["text"], "No reply", "Try again", *LOST_REPLY, "Why?", "Claude", "Because."]
+        self.assertEqual(self.shown(), shown)
+        self.assertEqual(self.announced()[-1], "\n".join(["Claude replied: Because.", *LOST_REPLY]))
+        self.save(self.path, QUESTION, REPLY)
+        self.type("How?")
+        QTest.keyClick(self.chat.question, Key.Key_Return)
+        self.end_waiting()
+        self.assertEqual(self.shown(), [QUESTION["text"], "Claude", "It's cheap removal.", *shown[3:], *NOT_SENT,
+                                        "How?"])
+        self.assertEqual(self.announced()[-1], "\n".join(NOT_SENT))
+        self.assertEqual((self.saved(self.path), len(self.claude.requests)), ([QUESTION, REPLY], 1))
+
+    def test_a_reply_and_a_question_that_cannot_be_saved_are_both_kept(self):
+        self.open_chat()
+        self.ask("Why?")
+        full = self.full_disk()
+        self.answer("Because.")
+        full.stop()
+        self.save(self.path, NEXT)
+        self.type("How?")
+        QTest.keyClick(self.chat.question, Key.Key_Return)
+        self.end_waiting()
+        self.assertEqual(self.shown(), [NEXT["text"], "No reply", "Try again", *LOST_REPLY, "Why?", "Claude",
+                                        "Because.", *NOT_SENT, "How?"])
+        self.assertEqual((self.saved(self.path), len(self.claude.requests)), ([NEXT], 1))
+
+    def test_an_error_stays_when_chat_json_is_moved_away_during_its_request(self):
+        self.open_chat()
+        self.ask("Why?")
+        (self.path / "chat.json").unlink()
+        self.answer(SimError("Claude API error 529: Overloaded"))
+        self.assertEqual(self.shown(), ["No reply", "Claude API error 529: Overloaded"])
+        self.assertIn("No reply\nClaude API error 529: Overloaded", self.announced())
+        self.back()
+        self.ask("New?")
+        self.assertEqual(self.claude.asked()[1:], [["New?"]])
+
     def test_a_chat_json_damaged_during_a_request_hides_neither_the_wait_nor_the_reply(self):
         self.open_chat()
         self.ask("Why?")
@@ -437,17 +563,19 @@ class KeptTest(ChatTest):
         self.assertEqual(self.shown()[0], "The chat is off")
         (self.path / "chat.json").rename(self.path / "old.json")
         self.back()  # and the app still has the reply
-        self.assertEqual(self.shown()[:3], ["Why?", "Claude", "Because."])
+        self.assertEqual(self.shown(), [HINT, *LOST_REPLY, "Why?", "Claude", "Because."])
 
-    def test_messages_from_another_window_stay_and_are_shown_after_reopening(self):
+    def test_messages_from_another_window_stay_and_are_shown(self):
         self.open_chat(QUESTION)
         self.save(self.path, QUESTION, REPLY)
         self.button().click()
         self.end_waiting()
-        self.assertIn("chat.json has messages that aren't on this page", self.shown()[2])
+        messages, error = [QUESTION["text"], "Claude", "It's cheap removal."], f"Nothing was sent to Claude. {CHANGED}"
+        self.assertEqual(self.shown(), [*messages, "No reply", error])
+        self.assertEqual(self.announced()[-1], f"No reply\n{error}")
         self.assertEqual((self.saved(self.path), self.claude.requests), ([QUESTION, REPLY], []))
-        self.back()
-        self.assertEqual(self.shown(), [QUESTION["text"], "Claude", "It's cheap removal."])
+        self.ask("Why?")
+        self.assertEqual(self.shown(), [*messages, "Why?", "Claude is replying"])
 
 
 class MessageTest(ChatTest):
@@ -598,6 +726,29 @@ class PanelTest(ChatTest):
         self.window.page.back_button.click()
         self.open_row()  # and so it is when the chat opens
         self.assertTrue(0 <= self.top(self.message()) < 60, self.top(self.message()))
+
+    def test_a_message_that_has_no_place_in_the_chat_comes_into_view_and_fits(self):
+        self.open_chat(*[QUESTION, REPLY] * 20)
+        self.ask("Why?")
+        self.save(self.path, *[QUESTION, REPLY] * 19)
+        self.answer(self.LONG)
+        for width in (1280, 560):
+            self.window.resize(width, 600)
+            self.window.page.back_button.click()
+            self.open_row()
+            self.settle()
+            box, = self.chat.boxes
+            self.assertTrue(0 <= self.top(box) < 60, self.top(box))
+            self.assert_text_fits(box)
+            for message in box.findChildren(chat_panel.Message):
+                size = message.document().size()
+                self.assertLessEqual(size.width(), message.viewport().width() + 2)
+                self.assertTrue(0 <= message.viewport().height() - size.height() < 2, message.size())
+        self.ask("How?")
+        self.answer("So.")
+        reply = self.message()  # the box's are older
+        self.assertEqual(reply.toPlainText(), "So.")
+        self.assertTrue(0 <= self.top(reply) < 60, self.top(reply))
 
     def test_a_reply_never_moves_what_is_being_read(self):
         self.open_chat(*[QUESTION, REPLY] * 20)
