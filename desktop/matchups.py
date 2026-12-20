@@ -1,6 +1,7 @@
 """Matchup folders: what the desktop app lists, reads and saves. Without PySide6, so plain Python can test it.
 
-A matchup is a folder in the layout of the command line's --out, plus matchup.json: the two pool files and the notes.
+A matchup is a folder in the layout of the command line's --out, plus matchup.json: the two pool files and the notes,
+and chat.json: the chat about the decks (chats.py).
 Anything in a folder may be missing, damaged or edited by hand.
 """
 import contextlib
@@ -209,7 +210,7 @@ def count_cards(pool, path=None):
 
 def check_pool(pool, path):
     """SimError if a pool is a file that the app writes in this matchup, under any name: it would be lost."""
-    for name in ("matchup.json", *FILES, "plan.json", *RESULTS["sim"], *RESULTS["goldfish"]):
+    for name in ("matchup.json", "chat.json", *FILES, "plan.json", *RESULTS["sim"], *RESULTS["goldfish"]):
         with contextlib.suppress(OSError, ValueError):  # one of them isn't there
             if os.path.samefile(pool, path / name):
                 raise SimError(f"{Path(pool).name} can't be a pool: it's the same file as {name} in {path.name}, which "

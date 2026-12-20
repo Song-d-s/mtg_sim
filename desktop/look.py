@@ -42,8 +42,9 @@ MANA_NAMES = {"W": "white", "U": "blue", "B": "black", "R": "red", "G": "green",
               "P": "2 life"}
 
 # A widget picks a variant with setProperty("look", ...): "panel", "main" (the gold button), "back" (a button without a
-# box), "secondary", "small" or "column" (text), "done", "active" or "current" (a build step), "underlined", or a
-# heading's place. Text colors that aren't here come from the palette in apply().
+# box), "secondary", "small" or "column" (text), "done", "active" or "current" (a build step), "underlined" or
+# "overlined", a part of the chat, or a heading's place.
+# Text colors that aren't here come from the palette in apply().
 STYLESHEET = Template("""
 QWidget { font-family: "Segoe UI"; font-size: 14px; }
 QMainWindow, QDialog {
@@ -53,6 +54,7 @@ QMainWindow, QDialog {
 QFrame[look="panel"] { background: $panel; border: 1px solid $strong_line; border-radius: 14px; }
 QFrame[look="panel"]:focus { border: 2px solid $focus; }
 QFrame[look="underlined"] { border: 0; border-bottom: 1px solid $thin_line; }
+QFrame[look="overlined"] { border: 0; border-top: 1px solid $thin_line; }
 QLabel[look="secondary"] { color: $secondary; }
 QLabel[look="small"] { min-height: 16px; color: $secondary; font-size: 12px; }
 QLabel[look="column"] { min-height: 16px; color: $secondary; font-size: 12px; font-weight: 600; }
@@ -72,6 +74,15 @@ ErrorLabel {
 NoticeLabel { background: $notice_fill; border-color: $strong_line; }
 ErrorLabel:focus { border: 2px solid $focus; padding: 11px 13px 11px 41px; }
 
+Heading[look="chat"] { font-size: 14px; font-weight: 600; }
+QLabel[look="claude"] { color: $secondary; font-size: 12px; font-weight: 600; }
+QTextEdit { border: 0; background: transparent; }
+QFrame[look="question"] { border: 1px solid $thin_line; border-radius: 10px; background: $track; }
+QFrame[look="problem"] { border: 1px solid $error_line; border-radius: 8px; background: $error_fill; }
+QFrame[look="problem"] ErrorLabel { padding-bottom: 2px; border: 0; background: transparent; font-weight: 600; }
+QScrollArea[look="history"] { border: 2px solid transparent; border-radius: 6px; background: transparent; }
+QScrollArea[look="history"]:focus { border-color: $focus; }
+
 QListWidget { padding: 10px 8px; }
 QListWidget:focus { padding: 9px 7px; }
 QListWidget, QTableWidget { outline: 0; }  /* the selected row has its own mark */
@@ -85,13 +96,15 @@ QHeaderView::section {
     padding: 6px 12px; border: 0; border-bottom: 1px solid $thin_line; background: transparent;
     color: $secondary; font-size: 12px; font-weight: 600;
 }
-QScrollArea[look="panel"] > #qt_scrollarea_viewport > QWidget { background: transparent; }
+QScrollArea[look="panel"] > #qt_scrollarea_viewport > QWidget,
+QScrollArea[look="history"] > #qt_scrollarea_viewport > QWidget { background: transparent; }
 QProgressBar { min-height: 8px; max-height: 8px; border: 0; border-radius: 4px; background: $track; }
 QProgressBar::chunk { border-radius: 4px; background: $gold; }
 QProgressBar[maximum="0"]::chunk { width: 120px; }  /* the moving part of one without an end */
 
 QPlainTextEdit { padding: 6px 10px; border: 1px solid $thin_line; border-radius: 6px; background: $field; }
 QPlainTextEdit:focus { border: 2px solid $focus; padding: 5px 9px; }
+QPlainTextEdit:disabled { background: $button; }
 QLineEdit, QComboBox, QSpinBox, QPushButton {
     min-height: 24px; padding: 5px 10px; border: 1px solid $thin_line; border-radius: 6px; background: $field;
 }

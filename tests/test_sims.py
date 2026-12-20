@@ -12,7 +12,7 @@ from unittest import mock
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
 import sealed_sim  # noqa: E402
-from desktop import matchups, sims  # noqa: E402
+from desktop import chats, matchups, sims  # noqa: E402
 from desktop.sims import Test  # noqa: E402
 from sealed_sim import SimError  # noqa: E402
 from test_matchups import MatchupsTest, decided, make_link  # noqa: E402
@@ -591,6 +591,20 @@ class ResumeTest(SimsTest):
         self.assertEqual(self.look_up(Test("sim", 0, 1)).test, Test("sim", 0, 1, games=200))
         self.assertEqual(self.look_up(Test("goldfish", 1)).test, Test("goldfish", 1, games=3, new_match=True))
         self.assertEqual(self.look_up(Test("sim", 0, 0)).test.games, 1000)
+
+    def test_a_test_and_the_chat_never_touch_each_others_files(self):
+        question, reply = {"role": "user", "text": "Why?"}, {"role": "assistant", "text": "Because."}
+        matchups.save_setup(self.path, notes="mine")
+        chats.save_chat(self.path, [question], [])
+        before = self.files()
+        for start_over in (False, True):
+            self.assertTrue(self.run_test(self.TEST, start_over=start_over))
+        after = self.files()
+        self.assertEqual([name for name in before if after[name] != before[name]], ["matchup.json"])
+        chats.save_chat(self.path, [question, reply], [question])
+        last = self.files()
+        self.assertEqual([name for name in last if last[name] != after.get(name)], ["chat.json"])
+        self.assertEqual((last["chat.lock"], json.loads(last["matchup.json"])["notes"]), (b"", "mine"))
 
     def test_a_matchup_from_the_command_line_gets_a_matchup_json(self):
         self.run_test(self.TEST)

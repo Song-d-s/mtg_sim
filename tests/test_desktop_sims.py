@@ -17,6 +17,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"  # before any Qt import: no test may
 sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
 
 import test_desktop_matchups as screens  # noqa: E402  (skips this module too without PySide6)
+import test_desktop_chat as chats  # noqa: E402
 from PySide6.QtCore import QPoint, Qt, QTimer  # noqa: E402
 from PySide6.QtGui import QColor, QImage, QPainter  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
@@ -173,6 +174,7 @@ class ChoicesTest(SimScreens):
         self.end_build()
         self.assertTrue(self.window.page.tabs.isTabEnabled(1))
         self.assertEqual(self.window.page.tabs.currentIndex(), 0)
+        self.assertTrue(self.window.page.chat.question.isEnabled())
 
     def test_the_tab_is_off_for_a_damaged_plan_and_without_my_decks(self):
         for name, plan in (("damaged", "{"), ("none of mine", '{"mine": [], "theirs": []}')):
@@ -843,6 +845,62 @@ class CloseTest(SimScreens):
         self.assertFalse(self.window.isVisible())
 
 
+class ChatTest(SimScreens, chats.ChatTest):
+    """The chat on the Decks tab during a test of the same matchup."""
+
+    def setUp(self):
+        super().setUp()
+        self.path = self.matchup(*[chats.QUESTION, chats.REPLY] * 20)
+        self.open()
+        self.start(self.open_tests())
+
+    def assert_newest_in_view(self, text):
+        """The chat shows its newest message without scrolling. Until now its tab was hidden."""
+        self.window.page.tabs.setCurrentIndex(0)
+        self.settle()
+        message = self.message()
+        self.assertEqual(message.toPlainText(), text)
+        view = self.chat.history.viewport()
+        self.assertTrue(view.rect().contains(message.mapTo(view, QPoint(0, 0))))
+
+    def test_neither_changes_the_other(self):
+        self.window.page.back_button.click()
+        page = self.open_row()
+        self.assertIs(page.tabs.currentWidget(), page.tests)
+        self.assertTrue(page.tests.cancel_button.hasFocus())
+        self.assert_newest_in_view("It's cheap removal.")
+        self.ask("Why?")
+        self.sim.play(50, 60)
+        self.wait(lambda: self.window.testing.done == 50)
+        page.tabs.setCurrentWidget(page.tests)
+        page.tests.cancel_button.setFocus()
+        self.answer("Because.")
+        self.assertTrue(page.tests.cancel_button.hasFocus())
+        self.assertIn("50 of 1,000 games, about 1 minute left", self.shown())
+        self.assert_newest_in_view("Because.")
+        self.type("And")
+        self.sim.finish(even(600, 400))
+        self.end()
+        self.assertEqual((app.focusWidget(), self.chat.question.toPlainText()), (self.chat.question, "And"))
+        self.assertEqual([message["text"] for message in self.saved(self.path)[40:]], ["Why?", "Because."])
+        page.tabs.setCurrentWidget(page.tests)
+        self.assertIn("60.0%", self.shown())
+
+    def test_closing_asks_only_about_the_test_and_waits_only_for_forge(self):
+        self.sim.ended.clear()
+        self.window.page.tabs.setCurrentIndex(0)
+        self.ask("Why?")
+        self.window.close()
+        question = app.activeModalWidget()
+        self.assertEqual(question.text(), "Week 6 is still being tested. If you close the app now, the test stops. The "
+                                          "finished games are kept, so you can resume it later.")
+        question.button(Close).click()
+        self.assertTrue(self.window.isVisible())
+        self.sim.ended.set()
+        self.wait(lambda: not self.window.isVisible())
+        self.assertTrue(self.chat.chat.request)  # Claude hasn't replied yet
+
+
 class ForgeMissingTest(SimScreens):
     def test_a_missing_forge_is_explained_and_fixed_in_the_settings(self):
         gone = self.dir / "gone.jar"
@@ -1020,7 +1078,7 @@ class LayoutTest(SimScreens):
         self.add_results(self.path, {(0, 0): {"tally": rounds}}, goldfish=True)
         self.open()
         tab = self.open_tests()
-        for size in ((1280, 760), (900, 600)):
+        for size in ((1280, 760), (900, 600), (560, 500)):
             self.window.resize(*size)
             for mode in tab.modes:
                 with self.subTest(mode, size=size):
