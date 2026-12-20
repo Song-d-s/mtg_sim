@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -213,7 +214,8 @@ class LockTest(ChatsTest):
     BUSY = "Another window of the app is saving this matchup's chat. Try again in a moment."
 
     def test_two_windows_never_replace_each_others_messages(self):
-        at_replace, go, replace, results = threading.Event(), threading.Event(), os.replace, {}
+        at_replace, refused, go = threading.Event(), threading.Event(), threading.Event()
+        replace, results = os.replace, {}
 
         def slow_replace(*args):
             if not at_replace.is_set():  # only the first window's first one
@@ -221,20 +223,26 @@ class LockTest(ChatsTest):
                 go.wait(30)
             replace(*args)
 
+        def sleep(seconds):  # on every system, locked() does this only when another window has the lock
+            refused.set()
+            time.sleep(seconds)
+
         def window(name, question):
             results[name] = self.ask(question, saved=[])
         first, second = (threading.Thread(target=window, args=args) for args in (("A", QUESTION), ("B", NEXT)))
-        with mock.patch.object(os, "replace", slow_replace):
+        with mock.patch.object(os, "replace", slow_replace), mock.patch.object(chats, "LOCK_WAIT", 30), \
+                mock.patch.object(chats, "time", mock.Mock(wraps=time, sleep=sleep)):
             first.start()
             self.assertTrue(at_replace.wait(30))
             second.start()
-            second.join(0.3)  # it waits, or it replaces the file right now
-            go.set()
+            overlapped = refused.wait(10)
+            go.set()  # also if they didn't, or the first would go on waiting
             first.join(30)
             second.join(30)
         self.assertEqual(results, {"A": (REPLY["text"], ""), "B": (None, f"Nothing was sent to Claude. {CHANGED}")})
         self.assertEqual([body["messages"][0]["content"] for _, body, _ in self.requests], [QUESTION["text"]])
         self.assertEqual(chats.read_chat(self.path), [QUESTION, REPLY])
+        self.assertTrue(overlapped, "the second window never met the first one's lock")
 
     def test_another_windows_lock_is_waited_for_only_briefly(self):
         self.save(QUESTION, REPLY)
