@@ -386,7 +386,8 @@ decks against each other. You can't change the decks; if asked for changes, desc
 
 def chat_system_prompt(my_pool, opp_pool, plan):
     """The chat's system prompt from both pools and plan.json. Only card lists and deck text go in,
-    no file names. Any word with an "@" (emails, @handles) becomes "[removed]"; a plain username
+    no file names. A deck's own cards go in if the caller adds them to it: "cards": [(count, name), ...].
+    Any word with an "@" (emails, @handles) becomes "[removed]"; a plain username
     without "@" can't be told apart from deck text, so callers must keep those out of plan.json
     and the pool's card names."""
     parts = [CHAT_ROLE, "", pool_to_text(my_pool, "MY POOL"), "", pool_to_text(opp_pool, "OPPONENT'S POOL"),
@@ -396,6 +397,10 @@ def chat_system_prompt(my_pool, opp_pool, plan):
         for d in plan[side]:
             odds = f" - likelihood {d['likelihood']:.0%}" if side == "theirs" else ""
             parts += ["", f"## {d['label']} ({d.get('colors', '')}){odds}", d.get("plan", "")]
+            if d.get("cards"):
+                parts += ["Main deck:", *(f"{count} {name}" for count, name in d["cards"])]
+            if d.get("sideboard_notes"):
+                parts.append(f"Sideboard notes: {d['sideboard_notes']}")
     # Anchored at word starts: unanchored, a long word without "@" takes quadratic time.
     return re.sub(r"(?<!\S)\S*@\S*", "[removed]", "\n".join(parts))
 
