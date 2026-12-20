@@ -79,6 +79,45 @@ class FinishedGamesTest(EngineTest):
             self.finished()
 
 
+class CancelTest(EngineTest):
+    """A test can have 100,000 batches, so a cancel mustn't wait until all of them were looked at."""
+
+    def setUp(self):
+        super().setUp()
+        self.args.games, self.args.batch, self.cancel = 500, 1, threading.Event()
+
+    def test_counting_stops_without_a_partial_count(self):
+        self.args.games = 5
+        self.run_sim()
+        self.args.games, real, read = 500, sealed_sim.finished_log, []
+
+        def finished_log(job, fingerprint):
+            read.append(job)
+            if len(read) == 3:
+                self.cancel.set()
+            return real(job, fingerprint)
+        with mock.patch.object(sealed_sim, "finished_log", finished_log):
+            self.assertIsNone(self.finished(cancel=self.cancel))
+        self.assertEqual(len(read), 3)
+        self.assertEqual(self.finished(cancel=threading.Event()), 5)
+
+    def test_planning_stops(self):
+        self.cancel.set()
+        jobs, _ = sealed_sim.plan_batches(self.plan, [(0, 0), (0, 1)], self.args, "", self.cancel)
+        self.assertEqual(jobs, [])
+        self.assertEqual(len(sealed_sim.plan_batches(self.plan, [(0, 0), (0, 1)], self.args, "")[0]), 1000)
+
+    def test_a_run_that_is_cancelled_does_not_line_up_its_batches(self):
+        lined_up, real = [], sealed_sim.ThreadPoolExecutor.submit
+
+        def submit(pool, work, job, *args):
+            lined_up.append(job)
+            return real(pool, work, job, *args)
+        with mock.patch.object(sealed_sim.ThreadPoolExecutor, "submit", submit):
+            self.assertIsNone(self.run_sim(cancel=self.cancel, ready=self.cancel.set))
+        self.assertEqual(len(lined_up), 1)  # the test game
+
+
 class TimeLeftTest(EngineTest):
     """progress gets the seconds left. Batches taken from earlier logs take no time."""
 

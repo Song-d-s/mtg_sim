@@ -14,6 +14,7 @@ MODES = (("sim", "Full sim", "My deck against one of theirs"),
          ("draw", "Draw sim", "Opening hands and draws, no Forge"))
 TITLES = {mode: title for mode, title, _ in MODES}
 SIDES = tuple(zip(sims.SIDES, ("On the play", "On the draw")))
+NOT_KEPT = "The number of games can't be kept"
 
 
 class Run(Task):
@@ -23,9 +24,13 @@ class Run(Task):
         super().__init__()
         self.path, self.plan, self.test, self.cancel = path, plan, test, threading.Event()
         self.playing, self.done, self.seconds = False, 0, 0  # seconds left, or 0 if nothing tells yet
+        self.kept = True  # whether the number of games is kept in matchup.json
         self.step.connect(self.note)
 
     def note(self, step, counts):
+        if step == "not kept":
+            self.kept = False
+            return
         self.playing = step == "playing"
         self.done, self.seconds = counts
 
@@ -56,6 +61,10 @@ def undecided(stats):
     if stats["missing"]:
         parts.append(f"{counted(stats['missing'], 'game')} with no result")
     return " and ".join(parts)
+
+
+def no_first_player(state):
+    return f"{counted(state.left_out, 'game')} with no logged first player"
 
 
 def column(*widgets, spacing=2, margins=(0, 0, 0, 0)):
@@ -183,14 +192,14 @@ class SimTab(QWidget):
 
     def __init__(self, path, plan, forge, run, last):
         """plan is the one the page shows, with at least one of my decks. forge returns the saved path of Forge. run is
-        the Run in the window, of any matchup, or None. last is (sims.Test, error) of the last run here, or None."""
+        the Run in the window, of any matchup, or None. last is the last run's (sims.Test, error, Run.kept), or None."""
         super().__init__()
         self.path, self.plan, self.forge, self.run = path, plan, forge, run
         self.state = None  # the sims.State of the chosen test, once it was read
         self.typed = False  # whether the fields have this test's number of games, and not one that is still to be read
-        self.reading = None  # the Task that reads it
+        self.reading = None  # the Task that reads it. Setting its cancel stops it.
         self.drawing, self.draws = None, None  # the Task of the draw sim, and what it returned
-        self.error = last[1] if last else ""
+        self.error, self.kept = last[1:] if last else ("", True)
         self.bar = self.progress = self.cancel_button = self.settings_button = None  # only while they are there
 
         layout = QHBoxLayout(self, spacing=14)
@@ -206,6 +215,7 @@ class SimTab(QWidget):
         if self.own_run():
             self.choose(run.test)
             self.follow(run)
+        self.typed = bool(self.own_run() or not self.kept)  # then the file may have another number, or none
 
     # The choices
 
@@ -307,6 +317,7 @@ class SimTab(QWidget):
     def another_test(self):
         """Another test was chosen. Its games are those that were asked for before."""
         self.error, self.state, self.typed, self.drawing, self.draws = "", None, False, None, None
+        self.kept = True  # or it isn't about this test
         self.look_up()
 
     def other_games(self):
@@ -315,17 +326,24 @@ class SimTab(QWidget):
 
     def look_up(self):
         """Read what is known about the chosen test, on another thread. The right side changes when that is there."""
+        self.stop_reading()
         test = self.own_run().test if self.own_run() else self.chosen()
         if test.mode == "draw":
-            self.reading = None
             self.render()
             return
         if not self.typed:
             test = test._replace(games=0)
         self.reading = Task()
+        self.reading.cancel = threading.Event()
         self.reading.finished.connect(self.show_read)
-        self.reading.start(sims.look_up, self.path, self.plan, test, self.forge())
+        self.reading.start(sims.look_up, self.path, self.plan, test, self.forge(), self.reading.cancel)
         self.show_choices()
+
+    def stop_reading(self):
+        """Nothing needs any more what is being read. It can be 100,000 logs."""
+        if self.reading:
+            self.reading.cancel.set()
+            self.reading = None
 
     def show_read(self):
         if not self.reading or self.reading.error is None:
@@ -344,6 +362,11 @@ class SimTab(QWidget):
         super().showEvent(event)
         if not event.spontaneous():  # the tab was opened. Its files may have changed since it was open before.
             self.look_up()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        if not event.spontaneous():
+            self.stop_reading()
 
     # Runs
 
@@ -371,13 +394,17 @@ class SimTab(QWidget):
         """Show a run that started in the window: how far it is, or that another matchup is being tested."""
         self.run = run
         if self.own_run():
-            self.error = ""
+            self.error, self.kept = "", run.kept
             run.step.connect(self.show_progress)
         self.render()
         if self.cancel_button and self.isVisible():
             self.cancel_button.setFocus()
 
     def show_progress(self):
+        if self.own_run() and self.kept and not self.run.kept:
+            self.kept = False
+            self.render()
+            look.announce(self.view, NOT_KEPT)
         if self.bar and self.run:
             self.bar.setValue(self.run.done)
             self.progress.setText(self.run.text())
@@ -463,6 +490,10 @@ class SimTab(QWidget):
             self.settings_button = QPushButton("Open settings")
             self.settings_button.clicked.connect(self.open_settings)
             parts.append(column(look.NoticeLabel(problem, wordWrap=True), line(self.settings_button), spacing=10))
+        if not self.kept:
+            parts.append(look.NoticeLabel(
+                f"{NOT_KEPT}\nmatchup.json in {self.path.name} can't be saved. After a restart, or after you choose "
+                "another test, enter the same number again to go on with this one.", wordWrap=True))
         return parts + (self.error_parts() if self.error != problem else [])
 
     def title(self):
@@ -486,7 +517,7 @@ class SimTab(QWidget):
         elif state and state.finished and state.action:
             parts += self.stopped_parts(kind, state, bool(result))
         if not run and state:
-            parts += result or ([] if len(parts) > 1 else [look.plain_label(self.not_run(state.result), "secondary")])
+            parts += result or ([] if len(parts) > 1 else [look.plain_label(self.not_run(state), "secondary")])
         if state and mode == "sim":
             parts.append(column(heading("Every pair so far", "message"), self.pairs(state.results, run and test),
                                 spacing=6))
@@ -495,8 +526,10 @@ class SimTab(QWidget):
                                           "exact odds.", "secondary"))
         return parts
 
-    def not_run(self, result):
-        left_out = undecided(result) if result and "draws" in result else ""
+    def not_run(self, state):
+        if state.left_out:
+            return f"Not run yet. The last run has no result: {no_first_player(state)}."
+        left_out = undecided(state.result) if state.result and "draws" in state.result else ""
         return "Not run yet" + (f". The last run decided no game: {left_out}." if left_out else "")
 
     def games_bar(self, done, games):
@@ -520,7 +553,10 @@ class SimTab(QWidget):
 
     def stopped_parts(self, kind, state, has_result):
         games = f"{state.finished:,} of {state.test.games:,} games"
-        if state.finished == state.test.games:
+        if state.finished == state.test.games and has_result:
+            title, text = "", (f"All {state.finished:,} games are finished, but the result below may be an earlier one. "
+                               "Resume makes theirs.")
+        elif state.finished == state.test.games:
             title, text = "no result yet", f"All {state.finished:,} games are finished. Resume makes their result."
         elif has_result or state.action == "run":  # it has one, so this isn't all there is
             title, text = "", f"{games} are finished. A run plays the others."
@@ -607,7 +643,8 @@ class SimTab(QWidget):
             part = column(*parts, spacing=4)
             part.layout().addStretch()
             row.addWidget(part, 1)
-        return [look.plain_label(f"Goldfish, {counted(games, 'game')} against 40 Plains", "secondary"), charts,
+        left_out = f", {no_first_player(self.state)} left out" if self.state.left_out else ""
+        return [look.plain_label(f"Goldfish, {counted(games, 'game')} against 40 Plains{left_out}", "secondary"), charts,
                 table("Goldfish result", ["", "Games", "Won", "Not won", "Median round", "Middle half"], rows,
                       (22, 12, 12, 14, 18, 22)),
                 look.plain_label("Round N is usually my deck's Nth turn. Not won means my deck lost, for example by "

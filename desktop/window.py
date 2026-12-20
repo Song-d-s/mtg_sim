@@ -340,7 +340,7 @@ class MainWindow(QMainWindow):
         self.building = None  # the Task of the build that is running; only one at a time
         self.errors = {}  # {matchup folder: what went wrong in its last build}, while the app runs
         self.testing = None  # the sim_tab.Run that is running; only one at a time
-        self.tested = {}  # {matchup folder: (plan, test, what went wrong) of its last test}, while the app runs
+        self.tested = {}  # {matchup folder: (plan, test, error, Run.kept) of its last test}, while the app runs
         self.leaving = False
         self.setWindowTitle("Sealed deck sim")
         self.setMinimumWidth(560)
@@ -439,7 +439,7 @@ class MainWindow(QMainWindow):
 
     def finish_test(self):
         run, self.testing = self.testing, None
-        self.tested[run.path] = run.plan, run.test, run.error
+        self.tested[run.path] = run.plan, run.test, run.error, run.kept
         if self.leaving:
             self.close()
             return

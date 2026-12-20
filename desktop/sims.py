@@ -46,12 +46,20 @@ class Test(NamedTuple):
         return "goldfish_" if self.mode == "goldfish" else ""
 
 
+class Asked(NamedTuple):
+    """What matchup.json says about a test's last run."""
+    games: int = 0  # 0: nothing
+    new_match: bool = False
+    saved: bool | None = None  # whether both result files have its result. None: nothing tells
+    no_first_player: int = 0  # goldfish games without a logged first player: goldfish.csv has no place for them
+
+
 class State(NamedTuple):
     """What is known about a test that isn't running."""
     test: Test  # with the number of games
     problem: str  # why Forge can't run: a title and a line below it, or ""
     finished: int  # how many of the games are in logs that a run reuses
-    asked: int  # how many games its last run was for, or 0 if nothing tells
+    asked: Asked
     results: dict  # {(my deck, their deck): result} of every pair, or of every deck with their deck 0 for goldfish
 
     @property
@@ -59,31 +67,42 @@ class State(NamedTuple):
         return self.results.get((self.test.mine, self.test.theirs))
 
     @property
+    def left_out(self):
+        """How many games the goldfish result leaves out because Forge logged no first player. 0 if nothing tells: the
+        result may be the command line's by now."""
+        known = self.result and games_in(self.result) + self.asked.no_first_player == self.asked.games
+        return self.asked.no_first_player if known else 0
+
+    @property
     def action(self):
         """What a run would do: "run", "resume", or "" if every game is finished and in the result."""
-        tested = games_in(self.result) if self.result else 0
+        tested = games_in(self.result) + self.left_out if self.result else 0
         if self.finished == self.test.games:
-            return "" if tested >= self.finished else "resume"
-        before = self.asked or tested  # when all of those are finished, more games were asked for since
+            return "resume" if self.asked.saved is False or tested < self.finished else ""
+        # When all of those are finished, more games were asked for since.
+        before = self.asked.new_match == self.test.new_match and self.asked.games or tested
         return "run" if not self.finished or before and self.finished >= before else "resume"
 
 
 # What there is
 
-def look_up(path, plan, test, forge):
-    """The State of a test."""
-    asked, new_match = asked_before(path, test)
+def look_up(path, plan, test, forge, cancel):
+    """The State of a test, or None if it was cancelled."""
+    asked = asked_before(path, test)
     if not test.games:
-        test = test._replace(games=asked or GAMES[test.mode], new_match=new_match)
+        test = test._replace(games=asked.games or GAMES[test.mode], new_match=asked.new_match)
     problem, finished = forge_problem(forge), 0
     if not problem:
         with contextlib.suppress(SimError, OSError):  # a run explains it
-            finished = sealed_sim.finished_games(*engine_call(path, plan, test, forge))
+            _, call = checked(path, plan, test, forge, cancel)
+            finished = sealed_sim.finished_games(*call, cancel)
+    if cancel.is_set():
+        return None
     try:
         results = read_results(path, plan, test.mode)
     except Exception:  # damaged
         results = {}
-    return State(test, problem, finished, asked if new_match == test.new_match else 0, results)
+    return State(test, problem, finished, asked, results)
 
 
 def forge_problem(forge):
@@ -112,26 +131,33 @@ def engine_call(path, plan, test, forge):
 
 
 def asked_before(path, test):
-    """(games, whether each is a new match) of the test's last run, or (0, False)."""
+    """The test's Asked."""
     try:
         asked = matchups.read_own(path / "matchup.json")["tests"][test.name]
         games, new_match = asked["games"], asked["new_match"]
     except (KeyError, TypeError):
-        return 0, False
-    return (games, new_match is True) if type(games) is int and 0 < games <= MAX_GAMES else (0, False)
+        return Asked()
+    if type(games) is not int or not 0 < games <= MAX_GAMES:
+        return Asked()
+    saved, left_out = asked.get("saved"), asked.get("no_first_player")
+    return Asked(games, new_match is True, saved if type(saved) is bool else None,
+                 left_out if saved is True and type(left_out) is int and 0 < left_out <= games else 0)
 
 
-def save_asked(path, test):
-    """Keep the number of games in matchup.json. If that is damaged or a link, it stays as it is."""
+def save_asked(path, test, **result):
+    """Keep the number of games in matchup.json, and what Asked has about the result. False if it can't be saved. If it's
+    damaged or a link, it stays as it is."""
     file = path / "matchup.json"
     with contextlib.suppress(OSError, ValueError, TypeError, AttributeError):
         saved = {}
         if file.is_symlink():
-            return
+            return False
         with contextlib.suppress(FileNotFoundError):
             saved = matchups.read_json(file)
-        tests = saved.get("tests", {}) | {test.name: {"games": test.games, "new_match": test.new_match}}
+        tests = saved.get("tests", {}) | {test.name: {"games": test.games, "new_match": test.new_match, **result}}
         matchups.save_setup(path, **saved | {"tests": tests})
+        return True
+    return False
 
 
 # The results
@@ -220,23 +246,35 @@ def run(path, plan, test, forge, start_over, cancel, progress):
     """Play a test and save its result. False if it was cancelled; then, as after an error, the finished games stay.
 
     progress("checking", (finished games, 0)) comes before the test game and progress("playing", (finished games,
-    seconds left)) after it and after each batch. The seconds are 0 until there's something to go by."""
+    seconds left)) after it and after each batch. The seconds are 0 until there's something to go by.
+    progress("not kept", None) comes if matchup.json can't be saved. The run goes on."""
     if problem := forge_problem(forge):
         raise SimError(problem)
-    decks = deck_files(path, plan, test)
+    decks, call = checked(path, plan, test, forge, cancel)
+    if cancel.is_set():
+        return False
     if test.mode == "goldfish":
         put_goldfish(path)
-    call = engine_call(path, plan, test, forge)
-    check_logs(path, [job["log"] for jobs in sealed_sim.plan_batches(*call) for job in jobs])
+    kept = False
+
+    def keep():
+        nonlocal kept
+        kept = save_asked(path, test, saved=False)
+        if not kept:
+            progress("not kept", None)
     if not start_over:
-        save_asked(path, test)
-    finished = 0 if start_over else sealed_sim.finished_games(*call)
+        keep()
+    finished = 0 if start_over else sealed_sim.finished_games(*call, cancel)
+    if cancel.is_set():
+        return False
     progress("checking", (finished, 0))
 
     def ready():
         if start_over:  # only now: if the test game fails or is cancelled, the old games are still there
-            remove_logs(path, test)
-            save_asked(path, test)
+            remove_logs(path, test, cancel)
+            if cancel.is_set():
+                return
+            keep()
         progress("playing", (finished, 0))
 
     def show(done_games, total_games, job, cached, seconds):
@@ -257,13 +295,36 @@ def run(path, plan, test, forge, start_over, cancel, progress):
         save_result(path, plan, test, stats)
     except OSError as error:
         raise SimError("Every game is finished and kept, but the result couldn't be saved.\n" + matchups.explain(error))
+    if kept:
+        more = {}
+        if test.mode == "goldfish":
+            tally = stats[test.mine, test.theirs]["tally"]
+            more["no_first_player"] = sum(count for (side, *_), count in tally.items() if side is None)
+        save_asked(path, test, saved=True, **more)
     return True
+
+
+def checked(path, plan, test, forge, cancel):
+    """(what is in the test's deck files, its engine_call), once everything that a run reads or writes is known to be in
+    the matchup. Else SimError or OSError. It writes nothing. After a cancel, not everything was checked."""
+    decks = deck_files(path, plan, test)
+    if test.mode == "goldfish":
+        check_goldfish(path)
+    call = engine_call(path, plan, test, forge)
+    check_folder(path, "logs")
+    for jobs in sealed_sim.plan_batches(*call, cancel):
+        for job in jobs:
+            if cancel.is_set():
+                break
+            check_log(path, job["log"])
+    return decks, call
 
 
 def deck_files(path, plan, test):
     """What is in the test's deck files. SimError unless the matchup still has the plan that the page shows."""
     if matchups.read_plan(path) != plan:
         raise SimError(f"The decks of {path.name} have changed since you opened it. Open the matchup again.")
+    check_folder(path, "decks")
     decks = [plan["mine"][test.mine]] + ([plan["theirs"][test.theirs]] if test.mode == "sim" else [])
     return [matchups.deck_path(path, deck["file"]).read_bytes() for deck in decks]
 
@@ -274,29 +335,41 @@ def put_goldfish(path):
     with contextlib.suppress(FileExistsError):
         if not file.exists():
             matchups.add_file(file, sealed_sim.GOLDFISH_DECK.replace("\n", os.linesep).encode())
-    if file.read_text(encoding="utf-8", errors="replace") != sealed_sim.GOLDFISH_DECK:
-        raise SimError(f"goldfish.dck in the decks folder of {path.name} isn't the deck of 40 Plains that the app "
-                       "makes, so nothing was run. Rename or move it.")
+    check_goldfish(path)
 
 
-def check_logs(path, files):
+def check_goldfish(path):
+    """SimError if another file has the name of the goldfish's deck."""
+    file = matchups.deck_path(path, "goldfish.dck")
+    with contextlib.suppress(FileNotFoundError):
+        if file.read_text(encoding="utf-8", errors="replace") != sealed_sim.GOLDFISH_DECK:
+            raise SimError(f"goldfish.dck in the decks folder of {path.name} isn't the deck of 40 Plains that the app "
+                           "makes, so nothing was run. Rename or move it.")
+
+
+def check_folder(path, name):
+    """SimError if a folder of the matchup is a link: what is in it belongs to something else."""
+    if matchups.is_link(path / name):
+        raise SimError(f"The {name} folder in {path.name} is a link, so nothing was run. Move the link somewhere else.")
+
+
+def check_log(path, file):
     """SimError if a log that the run may write is a link: that would change a file somewhere else."""
-    if matchups.is_link(path / "logs"):
-        raise SimError(f"The logs folder in {path.name} is a link, so nothing was run. Move the link somewhere else.")
-    for file in files:
-        with contextlib.suppress(FileNotFoundError):
-            info = file.lstat()
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
-                raise SimError(f"{file.name} in the logs folder of {path.name} is a link or a folder, so nothing was "
-                               "run. Rename or move it.")
+    with contextlib.suppress(FileNotFoundError):
+        info = file.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+            raise SimError(f"{file.name} in the logs folder of {path.name} is a link or a folder, so nothing was "
+                           "run. Rename or move it.")
 
 
-def remove_logs(path, test):
+def remove_logs(path, test, cancel):
     """Remove the logs of the test's own batches, however many games they were for. Nothing else in the folder."""
     batch = re.compile(rf"{test.name}_b(\d{{3}}|[1-9]\d{{3,}})\.log")  # the names plan_batches gives
     try:
         with contextlib.suppress(FileNotFoundError):
             for file in sorted((path / "logs").iterdir()):
+                if cancel.is_set():
+                    return
                 if batch.fullmatch(file.name) and file.is_file(follow_symlinks=False):
                     file.unlink()
     except OSError as error:

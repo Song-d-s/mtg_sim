@@ -253,10 +253,10 @@ class ChoicesTest(SimScreens):
         go, real = threading.Event(), sims.look_up
         self.addCleanup(go.set)
 
-        def look_up(path, plan, test, forge):
+        def look_up(path, plan, test, forge, cancel):
             if test.theirs == 1:
                 go.wait(30)
-            return real(path, plan, test, forge)
+            return real(path, plan, test, forge, cancel)
         with mock.patch.object(sims, "look_up", look_up):
             tab.their_deck.setCurrentIndex(1)
             app.processEvents()
@@ -269,6 +269,32 @@ class ChoicesTest(SimScreens):
             go.set()  # the answer about the deck that isn't chosen any more changes nothing
             self.wait(lambda: not any(thread.daemon and thread.is_alive() for thread in late))
         self.assertIn(PAIR, self.shown())
+
+    def test_a_read_that_nothing_needs_any_more_is_stopped(self):
+        tab, cancels = self.open_tab(), []
+        tabs = self.window.page.tabs
+
+        def look_up(path, plan, test, forge, cancel):
+            cancels.append(cancel)
+            cancel.wait(30)
+        with mock.patch.object(sims, "look_up", look_up):
+            tab.look_up()
+            for name, action, goes_on in (("another deck", lambda: tab.their_deck.setCurrentIndex(1), True),
+                                          ("other games", lambda: tab.games.setValue(5), True),
+                                          ("draw sim", tab.modes["draw"].click, False),
+                                          ("full sim", tab.modes["sim"].click, True),
+                                          ("another tab", lambda: tabs.setCurrentIndex(0), False),
+                                          ("back", lambda: tabs.setCurrentIndex(1), True),
+                                          ("the list", self.window.page.back_button.click, False)):
+                with self.subTest(name):
+                    self.wait(lambda: len(cancels) > 0)
+                    before = len(cancels)
+                    action()
+                    self.assertTrue(all(cancel.is_set() for cancel in cancels[:before]))
+                    if goes_on:
+                        self.wait(lambda: len(cancels) > before)
+                        self.assertFalse(cancels[-1].is_set())
+                    self.assertEqual(len(cancels), before + goes_on)
 
 
 class RunTest(SimScreens):
@@ -503,6 +529,76 @@ class ResumeTest(SimScreens):
         self.assertEqual(self.shown()[1:3], ["50 of 200 games are finished. A run plays the others.", "Full sim, 200 games"])
         self.assertEqual(self.buttons(tab), ["Resume", "Start over"])
 
+    def test_a_number_of_games_that_cannot_be_kept_is_named(self):
+        tab = self.open_tab()
+        (self.path / "matchup.json").write_text("{", encoding="utf-8")
+        notice = ("The number of games can't be kept\nmatchup.json in Week 6 can't be saved. After a restart, or after you "
+                  "choose another test, enter the same number again to go on with this one.")
+
+        def notices():
+            return [label.text() for label in self.tab().view.findChildren(look.NoticeLabel)]
+        self.choose(tab, games=200)
+        tab.workers.setValue(1)
+        self.hold = 1
+        self.press(tab.run_button)
+        self.wait(lambda: self.window.testing.done == 50)
+        self.assertEqual(notices(), [notice])  # while it runs: closing the app may be next
+        self.assertTrue(tab.cancel_button.hasFocus())
+        self.assertIn("The number of games can't be kept", self.announced())
+        # The page still has the number, also after another page.
+        self.window.page.back_button.click()
+        tab = self.open_tests()
+        self.assertEqual((notices(), tab.games.value()), ([notice], 200))
+        self.cancel_at(tab, 50)
+        self.assertIn("Stopped at 50 of 200 games. Finished games are kept.", self.shown())
+        self.window.page.back_button.click()
+        tab = self.open_tests()
+        self.assertEqual((notices(), tab.games.value(), self.buttons(tab)), ([notice], 200, ["Resume", "Start over"]))
+        self.choose(tab, theirs=1)
+        self.assertEqual((notices(), tab.games.value()), ([], 1000))
+        self.assertEqual((self.path / "matchup.json").read_text(encoding="utf-8"), "{")
+        # The next run can save it.
+        (self.path / "matchup.json").unlink()
+        self.choose(tab, theirs=0, games=200)
+        self.hold = None
+        self.press(tab.run_button)
+        self.end()
+        self.assertEqual((notices(), self.buttons(tab)), ([], ["Start over"]))
+
+    def test_a_result_that_could_not_be_saved_is_made_by_resume_also_beside_an_older_one(self):
+        tab, real = self.open_tab(), matchups.replace_file
+
+        def replace_file(file, data):
+            if file.name == "results.txt":
+                raise PermissionError(13, "Permission denied", str(file))
+            real(file, data)
+        self.choose(tab, games=200)
+        self.press(tab.run_button)
+        self.end()
+        with mock.patch.object(matchups, "replace_file", replace_file):
+            self.press(tab.start_over_button)
+            self.end()
+        self.assertIn("the result couldn't be saved.", tab.view.findChild(look.ErrorLabel).text())
+        self.window.close()
+        self.open()
+        tab = self.open_tests()
+        self.assertEqual(self.shown()[:3], [PAIR, "All 200 games are finished, but the result below may be an earlier one. "
+                                                  "Resume makes theirs.", "Full sim, 200 games"])
+        self.assertEqual(self.buttons(tab), ["Resume", "Start over"])
+        self.press(tab.run_button)
+        self.end()
+        self.assertEqual([forge_games(proc.cmd) for proc in self.launches], [1])
+        self.assertEqual(self.buttons(tab), ["Start over"])
+
+    def test_goldfish_games_without_a_first_player_need_no_resume(self):
+        tab = self.open_tab()
+        self.choose(tab, "goldfish", games=100)
+        self.press(tab.run_button)  # this fake never logs who plays first
+        self.end()
+        self.assertEqual(self.shown(), ["How fast Me1 WU Flyers wins", "Not run yet. The last run has no result: 100 games "
+                                                                       "with no logged first player."])
+        self.assertEqual(self.buttons(tab), ["Start over"])
+
     def test_a_matchup_folder_that_goes_away_ends_the_run_and_every_forge(self):
         tab = self.open_tab()
         moved = self.dir / "moved"
@@ -548,7 +644,7 @@ class ResumeTest(SimScreens):
         self.wait(lambda: not self.window.isVisible())
         self.assertTrue(all(proc.poll() is not None for proc in self.launches))
         plan = matchups.read_plan(self.path)
-        self.assertEqual(sims.look_up(self.path, plan, Test("sim", 0, 0), str(self.forge)).finished, 50)
+        self.assertEqual(sims.look_up(self.path, plan, Test("sim", 0, 0), str(self.forge), threading.Event()).finished, 50)
 
 
 class OneTestTest(SimScreens):
@@ -765,6 +861,21 @@ class GoldfishTest(SimScreens):
                          ["31", "30", "1", "8", "8"])
         self.choose(tab, mine=1)
         self.assertIn("Not run yet", self.shown())
+
+    def test_games_without_a_first_player_are_named_where_the_app_knows_them(self):
+        tab = self.open_tab()
+        for count, left_out in ((1, "1 game"), (2, "2 games")):
+            self.choose(tab, "goldfish", games=3 + count)
+            self.start(tab)
+            rounds = {("on_play", True, 5): 2, ("on_draw", True, 7): 1, (None, True, 6): count}
+            self.sim.finish({"tally": rounds})
+            self.end()
+            self.assertEqual(self.shown()[1], f"Goldfish, 3 games against 40 Plains, {left_out} with no logged first player "
+                                              "left out")
+        self.add_results(self.path, {(0, 0): {"tally": {("on_play", True, 5): 2, (None, True, 6): 1}}}, goldfish=True)
+        self.window.page.back_button.click()
+        self.choose(self.open_tests(), "goldfish")  # the command line's result: its file doesn't have that number
+        self.assertEqual(self.shown()[1], "Goldfish, 2 games against 40 Plains")
 
     def test_a_side_without_wins_has_no_chart(self):
         self.path = self.built()

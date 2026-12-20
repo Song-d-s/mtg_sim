@@ -807,8 +807,8 @@ def run_batch(job, base_cmd, cwd, deck_dir, args, stopped, live, halt):
     return job, wins, draws, time.time() - start, False, games
 
 
-def plan_batches(plan, pairs, args, log_prefix):
-    """run_sim's batches for the pairs, and the test game of each pair."""
+def plan_batches(plan, pairs, args, log_prefix, cancel=None):
+    """run_sim's batches for the pairs, and the test game of each pair. Not all of them once cancel is set."""
     log_dir = Path(args.out) / "logs"
     # Each matchup is split into batches; seat order alternates so neither deck
     # always sits in the same seat.
@@ -816,7 +816,7 @@ def plan_batches(plan, pairs, args, log_prefix):
     for i, j in pairs:
         me, opp = plan["mine"][i], plan["theirs"][j]
         remaining, k = args.games, 0
-        while remaining > 0:
+        while remaining > 0 and not (cancel and cancel.is_set()):
             n = min(args.batch, remaining)
             me_first = k % 2 == 0
             jobs.append({
@@ -832,15 +832,21 @@ def plan_batches(plan, pairs, args, log_prefix):
     return jobs, probes
 
 
-def finished_games(plan, pairs, args, log_prefix=""):
-    """How many of the games run_sim would play it can take from earlier logs. Never starts Forge."""
+def finished_games(plan, pairs, args, log_prefix="", cancel=None):
+    """How many of the games run_sim would play it can take from earlier logs. Never starts Forge.
+
+    Setting the cancel event stops the count: then it's None.
+    """
     base_cmd, _ = forge_command(args.forge, args.java_mem)
+    cancel = cancel or threading.Event()
     deck_dir, games = Path(args.out) / "decks", 0
-    for job in plan_batches(plan, pairs, args, log_prefix)[0]:
+    for job in plan_batches(plan, pairs, args, log_prefix, cancel)[0]:
+        if cancel.is_set():
+            break
         fingerprint = batch_fingerprint(batch_command(job, base_cmd, deck_dir, args), deck_dir, job)
         if finished_log(job, fingerprint) is not None:
             games += job["games"]
-    return games
+    return None if cancel.is_set() else games
 
 
 def run_sim(plan, pairs, args, progress=None, cancel=None, log_prefix="", ready=None):
@@ -861,7 +867,7 @@ def run_sim(plan, pairs, args, progress=None, cancel=None, log_prefix="", ready=
     log_dir.mkdir(exist_ok=True)
     base_cmd, cwd = forge_command(args.forge, args.java_mem)
     cancel = cancel or threading.Event()
-    jobs, probes = plan_batches(plan, pairs, args, log_prefix)
+    jobs, probes = plan_batches(plan, pairs, args, log_prefix, cancel)
     ending, live = threading.Event(), []
 
     def stopped():
@@ -870,8 +876,12 @@ def run_sim(plan, pairs, args, progress=None, cancel=None, log_prefix="", ready=
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         def finished(batch_jobs, batch_args):
             """Yield each batch's run_batch result as it finishes, until the run is cancelled."""
-            pending = {pool.submit(run_batch, job, base_cmd, cwd, deck_dir, batch_args, stopped, live, ending.set)
-                       for job in batch_jobs}
+            pending = set()
+            for job in batch_jobs:
+                if cancel.is_set():
+                    break
+                pending.add(pool.submit(run_batch, job, base_cmd, cwd, deck_dir, batch_args, stopped, live,
+                                        ending.set))
             while pending and not cancel.is_set():
                 # Short waits keep the main thread able to receive Ctrl+C on Windows.
                 done, pending = wait(pending, timeout=_POLL_SECS, return_when=FIRST_COMPLETED)

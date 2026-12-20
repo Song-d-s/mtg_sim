@@ -63,8 +63,9 @@ class SimsTest(MatchupsTest):
         self.assertEqual(self.launches, [])
         return matchups.explain(cm.exception)
 
-    def look_up(self, test=Test("sim", 0, 0)):
-        return sims.look_up(self.path, self.plan, test, str(self.forge))
+    def look_up(self, test=Test("sim", 0, 0), cancel=None):
+        """What the page reads, also after a restart: it has only the files."""
+        return sims.look_up(self.path, self.plan, test, str(self.forge), cancel or threading.Event())
 
     def command_line(self, pairs, goldfish=False):
         """What the command line leaves for these stats: its result files, dated after the decks."""
@@ -387,6 +388,144 @@ class RunTest(SimsTest):
         self.assertEqual(file.read_text(encoding="utf-8"), "other")
 
 
+class CancelledEarlyTest(SimsTest):
+    """A test can have 100,000 logs. Cancel stops whatever the app does with them before Forge plays."""
+    TEST = Test("goldfish", 0, games=40, new_match=True)
+
+    def setUp(self):
+        super().setUp()
+        self.run_test(self.TEST)
+        self.before = self.files()
+
+    def cancels(self, owner, name, log, cancel=None):
+        """Set cancel on the first call of this function about a batch log, which log(its arguments) tells. Returns the
+        patch and the calls."""
+        calls, real = [], getattr(owner, name)
+
+        def call(*args, **kwargs):
+            if "_b" in log(args).name:
+                calls.append(args)
+                (cancel or self.cancel).set()
+            return real(*args, **kwargs)
+        return mock.patch.object(owner, name, call), calls
+
+    def changed(self):
+        after = self.files()
+        return {name for name in self.before.keys() | after.keys() if self.before.get(name) != after.get(name)}
+
+    def test_while_the_logs_are_checked(self):
+        for start_over in (False, True):
+            patch, calls = self.cancels(Path, "lstat", lambda args: args[0])
+            with self.subTest(start_over=start_over), patch:
+                self.assertIs(self.run_test(self.TEST, start_over=start_over), False)
+                self.assertEqual((len(calls), self.launches, self.steps, self.changed()), (1, [], [], set()))
+            self.cancel.clear()
+
+    def test_while_the_finished_games_are_counted(self):
+        patch, calls = self.cancels(sealed_sim, "finished_log", lambda args: args[0]["log"])
+        with patch:
+            self.assertIs(self.run_test(self.TEST), False)
+        self.assertEqual((len(calls), self.launches, self.steps), (1, [], []))  # no step: it would have a partial count
+        self.assertEqual(self.changed(), {"matchup.json"})  # the run had started, as with a cancel a moment later
+
+    def test_while_start_over_removes_the_old_logs(self):
+        patch, calls = self.cancels(Path, "unlink", lambda args: args[0])
+        with patch:
+            self.assertIs(self.run_test(self.TEST, start_over=True), False)
+        self.assertEqual([forge_games(proc.cmd) for proc in self.launches], [1])  # the test game
+        self.assertEqual(len(calls), 1)
+        self.assertEqual({Path(name).name for name in self.changed()}, {"goldfish_m1_o1_b001.log"})
+        state = self.look_up(Test("goldfish", 0))
+        self.assertEqual((state.finished, state.test.games, state.action), (39, 40, "resume"))
+
+    def test_a_look_up_that_nothing_needs_any_more(self):
+        for owner, name, log in ((Path, "lstat", lambda args: args[0]),
+                                 (sealed_sim, "finished_log", lambda args: args[0]["log"])):
+            cancel = threading.Event()
+            patch, calls = self.cancels(owner, name, log, cancel)
+            with self.subTest(name), patch:
+                self.assertIsNone(self.look_up(self.TEST, cancel))
+                self.assertEqual(len(calls), 1)
+
+
+class OutsideTest(SimsTest):
+    """Neither the page nor a run reads or writes a file outside the matchup, whatever its plan or a link in it says."""
+
+    def setUp(self):
+        super().setUp()
+        self.outside = self.dir / "outside"
+
+    def move_out(self, name):
+        """Put a folder or file of the matchup outside, and a link to it in its place."""
+        (self.path / name).rename(self.outside)
+        make_link(self.path / name, self.outside)
+
+    def check(self, test, message):
+        def content():
+            files = [self.outside] if self.outside.is_file() else self.outside.iterdir()
+            return {file.name: file.read_bytes() for file in files}
+
+        def noted(name):
+            real = getattr(Path, name)
+
+            def read(file, *args, **kwargs):
+                reads.append(file.resolve())
+                return real(file, *args, **kwargs)
+            return mock.patch.object(Path, name, read)
+        before, reads = content(), []
+        with noted("read_bytes"), noted("read_text"):
+            state = self.look_up(test)
+            refused = [self.refused(test, start_over=start_over) for start_over in (False, True)]
+        self.assertEqual((state.problem, state.finished), ("", 0))
+        self.assertEqual(refused, [message] * 2)
+        self.assertEqual([file for file in reads if not file.is_relative_to(self.path.resolve())], [])
+        self.assertEqual(content(), before)
+
+    def test_a_deck_name_in_the_plan_that_leaves_the_matchup(self):
+        self.outside.write_text("secret", encoding="utf-8")
+        plan = json.loads(self.text("plan.json"))
+        plan["mine"][0]["file"] = "../../outside"
+        (self.path / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        self.plan = matchups.read_plan(self.path)
+        for mode in ("sim", "goldfish"):
+            with self.subTest(mode):
+                self.check(Test(mode, 0, games=2), "The deck file '../../outside' isn't in this matchup's decks folder.")
+                self.assertFalse((self.path / "decks" / "goldfish.dck").exists())
+
+    def test_a_linked_decks_folder(self):
+        for mode in ("sim", "goldfish"):
+            self.run_test(Test(mode, 0, games=2))
+        (self.path / "decks" / "goldfish.dck").unlink()
+        self.move_out("decks")
+        for mode in ("sim", "goldfish"):
+            with self.subTest(mode):
+                self.check(Test(mode, 0, games=2), "The decks folder in Week 6 is a link, so nothing was run. Move the link "
+                                                   "somewhere else.")
+
+    def test_a_linked_goldfish_deck(self):
+        self.run_test(Test("goldfish", 0, games=2))
+        self.move_out("decks/goldfish.dck")
+        self.check(Test("goldfish", 0, games=2), "The deck file 'goldfish.dck' isn't in this matchup's decks folder.")
+
+    def test_a_linked_logs_folder(self):
+        self.run_test(Test("sim", 0, 0, games=2))
+        self.move_out("logs")
+        self.check(Test("sim", 0, 0, games=2),
+                   "The logs folder in Week 6 is a link, so nothing was run. Move the link somewhere else.")
+
+    def test_a_linked_log(self):
+        for hard in (True, False):
+            with self.subTest(hard=hard):
+                shutil.rmtree(self.path / "logs", ignore_errors=True)
+                self.outside.unlink(missing_ok=True)
+                self.run_test(Test("sim", 0, 0, games=100))
+                log = self.path / "logs" / "m1_o1_b002.log"
+                log.rename(self.outside)
+                make_link(log, self.outside, hard)
+                self.check(Test("sim", 0, 0, games=100), "m1_o1_b002.log in the logs folder of Week 6 is a link or a "
+                                                         "folder, so nothing was run. Rename or move it.")
+
+
 class ResumeTest(SimsTest):
     """What was asked for, what is finished, Resume, Start over and Cancel."""
     TEST = Test("sim", 0, 1, games=200, workers=1)
@@ -413,8 +552,9 @@ class ResumeTest(SimsTest):
         self.run_test(self.TEST)
         self.run_test(Test("goldfish", 1, games=3, new_match=True))
         saved = json.loads(self.text("matchup.json"))
-        self.assertEqual(saved.pop("tests"), {"m1_o2": {"games": 200, "new_match": False},
-                                              "goldfish_m2_o1": {"games": 3, "new_match": True}})
+        self.assertEqual(saved.pop("tests"), {
+            "m1_o2": {"games": 200, "new_match": False, "saved": True},
+            "goldfish_m2_o1": {"games": 3, "new_match": True, "saved": True, "no_first_player": 0}})
         self.assertEqual(saved, setup)
         self.assertEqual(self.look_up(Test("sim", 0, 1)).test, Test("sim", 0, 1, games=200))
         self.assertEqual(self.look_up(Test("goldfish", 1)).test, Test("goldfish", 1, games=3, new_match=True))
@@ -422,7 +562,8 @@ class ResumeTest(SimsTest):
 
     def test_a_matchup_from_the_command_line_gets_a_matchup_json(self):
         self.run_test(self.TEST)
-        self.assertEqual(json.loads(self.text("matchup.json")), {"tests": {"m1_o2": {"games": 200, "new_match": False}}})
+        self.assertEqual(json.loads(self.text("matchup.json")),
+                         {"tests": {"m1_o2": {"games": 200, "new_match": False, "saved": True}}})
 
     def test_a_damaged_or_linked_matchup_json_stays_and_the_run_goes_on(self):
         file, outside = self.path / "matchup.json", self.dir / "outside.json"
@@ -439,7 +580,26 @@ class ResumeTest(SimsTest):
                     self.assertTrue(self.run_test(self.TEST))
                 self.assertEqual(file.read_text(encoding="utf-8"),
                                  '{"notes": "mine"}' if content is None else content)
+                self.assertEqual(self.steps.count(("not kept", None)), 1)
         self.assertTrue(self.rows())
+
+    def test_a_matchup_json_that_cannot_be_written_is_reported_and_the_run_goes_on(self):
+        file, real = self.path / "matchup.json", matchups.os.replace
+        file.write_text('{"notes": "mine"}', encoding="utf-8")
+
+        def replace(new, name):
+            if Path(name).name == "matchup.json":
+                raise PermissionError(13, "Permission denied", str(name))
+            real(new, name)
+        for start_over in (False, True):
+            with self.subTest(start_over=start_over), mock.patch.object(matchups.os, "replace", replace):
+                self.cancel.clear()
+                self.assertFalse(self.run_test(self.TEST, self.stop_after(1), start_over=start_over))
+                self.assertEqual(self.steps.count(("not kept", None)), 1)
+                self.assertEqual(len(self.launches), 3)
+                self.assertEqual(self.text("matchup.json"), '{"notes": "mine"}')
+                self.assertEqual([path.name for path in self.path.glob("matchup.json*")], ["matchup.json"])
+                self.assertEqual(self.look_up(self.TEST).finished, 50)
 
     def test_strange_numbers_in_matchup_json_are_ignored(self):
         for games in (0, -5, True, 1.5, "200", None, 10 ** 9, [1]):
@@ -447,6 +607,12 @@ class ResumeTest(SimsTest):
                 asked = {"m1_o2": {"games": games, "new_match": False}}
                 (self.path / "matchup.json").write_text(json.dumps({"tests": asked}), encoding="utf-8")
                 self.assertEqual(self.look_up(Test("sim", 0, 1)).test.games, 1000)
+        for saved, left_out in (("yes", 2), (1, 2), (None, 2), (True, "2"), (True, -2), (True, True), (True, 10 ** 9)):
+            with self.subTest(saved=saved, left_out=left_out):
+                asked = {"goldfish_m1_o1": {"games": 2, "new_match": False, "saved": saved, "no_first_player": left_out}}
+                (self.path / "matchup.json").write_text(json.dumps({"tests": asked}), encoding="utf-8")
+                state = self.look_up(Test("goldfish", 0))
+                self.assertEqual((state.test.games, state.left_out, state.action), (2, 0, "run"))
 
     def test_cancel_keeps_the_finished_batches_and_resume_plays_the_rest(self):
         self.assertFalse(self.run_test(self.TEST, self.stop_after(2)))
@@ -504,6 +670,44 @@ class ResumeTest(SimsTest):
         self.assertFalse(self.run_test(self.TEST, self.stop_after(1), start_over=True))
         state = self.look_up(Test("sim", 0, 1))
         self.assertEqual((self.text("results.csv"), state.finished, state.action), (before, 50, "resume"))
+
+    def test_a_result_that_could_not_be_saved_is_made_from_the_logs(self):
+        """Also if an older result has as many games, or if only the first of the two files was saved."""
+        def lost(proc):
+            return "".join(game(number, 1, 9, 2) for number in range(1, forge_games(proc.cmd) + 1))
+        real = matchups.replace_file
+        for test in (self.TEST, Test("goldfish", 0, games=200, workers=1)):
+            names = matchups.RESULTS[test.mode]
+            self.run_test(test)
+            new = [self.text(name) for name in names]
+            for broken in names:
+                with self.subTest(broken):
+                    self.run_test(test, lost, start_over=True)
+                    old = [self.text(name) for name in names]
+                    self.assertFalse(set(old) & set(new))
+
+                    def replace_file(file, data):
+                        if file.name == broken:
+                            raise PermissionError(13, "Permission denied", str(file))
+                        real(file, data)
+                    with mock.patch.object(matchups, "replace_file", replace_file), self.assertRaises(SimError) as cm:
+                        self.run_test(test, start_over=True)
+                    self.assertIn("Every game is finished and kept", str(cm.exception))
+                    self.assertEqual([self.text(name) for name in names], old if broken == names[0] else [new[0], old[1]])
+                    state = self.look_up(test._replace(games=0))
+                    self.assertEqual((state.finished, state.test.games, state.action), (200, 200, "resume"))
+                    self.assertTrue(self.run_test(test))
+                    self.assertEqual([forge_games(proc.cmd) for proc in self.launches], [1])  # the test game
+                    self.assertEqual([self.text(name) for name in names], new)
+                    self.assertEqual(self.look_up(test._replace(games=0)).action, "")
+
+    def test_a_saved_result_that_is_gone_or_of_fewer_games_is_made_again(self):
+        self.run_test(self.TEST)
+        with mock.patch("sys.stdout", new_callable=io.StringIO):  # as the command line does for --games 100
+            sealed_sim.report(self.plan, {(0, 1): stats((25, 50), (25, 50))}, self.path)
+        self.assertEqual(self.look_up(Test("sim", 0, 1)).action, "resume")
+        (self.path / "results.csv").unlink()
+        self.assertEqual(self.look_up(Test("sim", 0, 1)).action, "resume")
 
     def test_start_over_removes_nothing_until_the_test_game_has_passed(self):
         self.run_test(self.TEST)
@@ -608,6 +812,27 @@ class ResumeTest(SimsTest):
         self.assertTrue(self.run_test(Test("goldfish", 0, games=2), script))
         self.assertTrue(self.run_test(Test("sim", 0, 0, games=2), script))
         self.assertIsNone(sims.headline(self.look_up().results[0, 0]))
+        for test, left_out in ((Test("goldfish", 0), 2), (Test("sim", 0, 0), 0)):  # no game had a logged first player
+            state = self.look_up(test)
+            self.assertEqual((state.finished, state.action, state.left_out), (2, "", left_out))
+
+    def test_goldfish_games_with_no_logged_first_player_are_finished_too(self):
+        def script(proc):
+            return self.play(proc).replace("Turn: Turn 1 (Ai(1)-x)\n", "", 1)  # in the first game of each batch
+        test = Test("goldfish", 0, games=100)
+        self.run_test(test, script)
+        self.assertIn("on neither side: 2 games with no logged first player", self.text("goldfish.txt"))
+        self.assertEqual([row["games"] for row in self.rows("goldfish.csv")[:2]], ["49", "49"])
+        state = self.look_up(Test("goldfish", 0))
+        self.assertEqual((state.finished, state.action, state.left_out), (100, "", 2))
+        self.assertEqual(self.look_up(test._replace(games=50)).action, "")
+        self.assertEqual(self.look_up(test._replace(games=150)).action, "run")
+        # Another deck's run changes nothing. After the command line's, nothing tells what the result leaves out.
+        self.run_test(Test("goldfish", 1, games=2))
+        self.assertEqual(self.look_up(Test("goldfish", 0)).left_out, 2)
+        self.command_line({(0, 0): {"tally": {("on_play", True, 6): 40, (None, True, 6): 10}}}, goldfish=True)
+        state = self.look_up(Test("goldfish", 0))
+        self.assertEqual((state.action, state.left_out), ("resume", 0))
 
 
 class ForgeTest(SimsTest):
