@@ -6,8 +6,8 @@ mulligans, hits its land drops on turns 2-5, has the colors for each spell and
 can cast it on curve. It measures mana only: whether a spell was drawn doesn't
 matter. Card data is the by_name dict of the engine's card_cache.json.
 
-Only the Python standard library is used. Not a command yet: the desktop sim
-screen will call simulate().
+Only the Python standard library is used. The desktop app's Test tab calls
+simulate().
 """
 import random
 import re
