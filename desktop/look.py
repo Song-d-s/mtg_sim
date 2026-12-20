@@ -7,7 +7,7 @@ from string import Template
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import (QAccessible, QAccessibleAnnouncementEvent, QColor, QFont, QFontDatabase, QPainter, QPalette,
                            QPen)
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QWidget
+from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QLabel, QStyle, QStyleOptionButton, QWidget
 
 FONTS = Path(__file__).parent / "fonts"
 
@@ -42,8 +42,8 @@ MANA_NAMES = {"W": "white", "U": "blue", "B": "black", "R": "red", "G": "green",
               "P": "2 life"}
 
 # A widget picks a variant with setProperty("look", ...): "panel", "main" (the gold button), "back" (a button without a
-# box), "secondary" or "small" (text), "done", "active" or "current" (a build step), "underlined" or "overlined", a
-# part of the chat, or a heading's place.
+# box), "secondary", "small" or "column" (text), "done", "active" or "current" (a build step), "underlined" or
+# "overlined", a part of the chat, or a heading's place.
 # Text colors that aren't here come from the palette in apply().
 STYLESHEET = Template("""
 QWidget { font-family: "Segoe UI"; font-size: 14px; }
@@ -57,6 +57,7 @@ QFrame[look="underlined"] { border: 0; border-bottom: 1px solid $thin_line; }
 QFrame[look="overlined"] { border: 0; border-top: 1px solid $thin_line; }
 QLabel[look="secondary"] { color: $secondary; }
 QLabel[look="small"] { min-height: 16px; color: $secondary; font-size: 12px; }
+QLabel[look="column"] { min-height: 16px; color: $secondary; font-size: 12px; font-weight: 600; }
 QLabel[look="done"] { color: $done; }
 QLabel[look="active"] { color: $gold; }
 QLabel[look="current"] { font-weight: 600; }
@@ -64,12 +65,14 @@ Heading { font-family: Cinzel; font-size: 20px; font-weight: 700; letter-spacing
 Heading[look="page"] { font-size: 26px; }
 Heading[look="matchup"] { font-size: 22px; }
 Heading[look="message"] { font-size: 16px; font-weight: 600; }
+Heading[look="number"] { color: $gold; font-size: 56px; }
 Heading[look="group"] { color: $gold; font-size: 14px; font-weight: 600; }
 Heading[look="side"] { color: $gold; font-size: 13px; font-weight: 600; }
 ErrorLabel {
     background: $error_fill; border: 1px solid $error_line; border-radius: 8px; padding: 12px 14px 12px 42px;
 }
 NoticeLabel { background: $notice_fill; border-color: $strong_line; }
+ErrorLabel:focus { border: 2px solid $focus; padding: 11px 13px 11px 41px; }
 
 Heading[look="chat"] { font-size: 14px; font-weight: 600; }
 QLabel[look="claude"] { color: $secondary; font-size: 12px; font-weight: 600; }
@@ -96,15 +99,17 @@ QHeaderView::section {
 QScrollArea[look="panel"] > #qt_scrollarea_viewport > QWidget,
 QScrollArea[look="history"] > #qt_scrollarea_viewport > QWidget { background: transparent; }
 QProgressBar { min-height: 8px; max-height: 8px; border: 0; border-radius: 4px; background: $track; }
-QProgressBar::chunk { width: 120px; border-radius: 4px; background: $gold; }
+QProgressBar::chunk { border-radius: 4px; background: $gold; }
+QProgressBar[maximum="0"]::chunk { width: 120px; }  /* the moving part of one without an end */
 
 QPlainTextEdit { padding: 6px 10px; border: 1px solid $thin_line; border-radius: 6px; background: $field; }
 QPlainTextEdit:focus { border: 2px solid $focus; padding: 5px 9px; }
 QPlainTextEdit:disabled { background: $button; }
-QLineEdit, QComboBox, QPushButton {
+QLineEdit, QComboBox, QSpinBox, QPushButton {
     min-height: 24px; padding: 5px 10px; border: 1px solid $thin_line; border-radius: 6px; background: $field;
 }
-QComboBox QLineEdit { min-height: 0; padding: 0; border: 0; background: transparent; }
+QSpinBox { max-height: 24px; }  /* its own idea of its height is a bit more than the other fields' */
+QComboBox QLineEdit, QSpinBox QLineEdit { min-height: 0; padding: 0; border: 0; background: transparent; }
 QComboBox { combobox-popup: 0; }  /* a plain list: Fusion's popup menu would ignore the colors below */
 QComboBox QAbstractItemView {
     background: $field; border: 1px solid $strong_line; outline: 0;
@@ -119,7 +124,17 @@ QPushButton[look="back"] {
     padding: 0 10px 4px; border-color: transparent; background: transparent; font-family: "Segoe UI"; font-size: 22px;
 }
 QLineEdit:read-only { color: $secondary; }
-QLineEdit:focus, QComboBox:focus { border: 2px solid $focus; padding: 4px 9px; }
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border: 2px solid $focus; padding: 4px 9px; }
+QRadioButton, QCheckBox { spacing: 10px; padding: 2px 4px 2px 0; border: 2px solid transparent; border-radius: 6px; }
+QRadioButton:focus, QCheckBox:focus { border-color: $focus; }
+QRadioButton::indicator, QCheckBox::indicator {
+    width: 14px; height: 14px; border: 2px solid $secondary; border-radius: 9px; background: $field;
+}
+QCheckBox::indicator { border-radius: 4px; }
+QRadioButton::indicator:checked { width: 8px; height: 8px; border: 5px solid $gold; }
+QCheckBox::indicator:checked { border-color: $gold; background: $gold; }
+QRadioButton::indicator:checked:disabled { border-color: $secondary; }
+QCheckBox::indicator:checked:disabled { border-color: $secondary; background: $secondary; }
 QPushButton:focus { border: 2px solid $focus; padding: 4px 13px; }
 QPushButton[look="main"]:focus { border-color: $focus; outline: 1px solid $on_gold; }
 QPushButton[look="back"]:focus { border-color: $focus; padding: 0 9px 4px; }
@@ -229,6 +244,22 @@ class NoticeLabel(ErrorLabel):
         painter.drawPolygon([QPointF(8, 2.2), QPointF(14.5, 13.5), QPointF(1.5, 13.5)])
         painter.drawLine(QPointF(8, 6.5), QPointF(8, 9.7))
         painter.drawPoint(QPointF(8, 11.8))
+
+
+class CheckBox(QCheckBox):
+    """A check box that draws its check mark, because the stylesheet could only take that from an image file."""
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.isChecked():
+            option = QStyleOptionButton()
+            self.initStyleOption(option)
+            box = self.style().subElementRect(QStyle.SubElement.SE_CheckBoxIndicator, option, self)
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(QPen(QColor(COLORS["on_gold"]), 2, c=Qt.PenCapStyle.RoundCap, j=Qt.PenJoinStyle.RoundJoin))
+            painter.translate(box.topLeft())
+            painter.drawPolyline([QPointF(4.5, 9.5), QPointF(7.5, 12.5), QPointF(13.5, 5.5)])
 
 
 def mana_symbol(symbol):

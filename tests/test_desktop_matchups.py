@@ -930,7 +930,7 @@ class DecksTest(ScreensTest):
         page = self.open_decks()
         self.assertEqual([spoken(w) for w in (page.back_button, page.list, page.view)],
                          ["Back to matchups", "Decks", "Open deck"])
-        self.assertEqual([page.tabs.tabText(i) for i in range(page.tabs.count())], ["Decks"])
+        self.assertEqual([page.tabs.tabText(i) for i in range(page.tabs.count())], ["Decks", "Test"])
 
 
 class EngineTest(ScreensTest):

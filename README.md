@@ -51,7 +51,7 @@ It writes `decks/goldfish.dck` (40 Plains that do nothing) and plays each of you
 
 ## Desktop app
 
-A window for the same tool. It has Claude build the decks from both pools and shows them with Claude's analysis. Run the games with the commands above. Those need no Python packages: only the desktop app uses uv and PySide6.
+A window for the same tool. It has Claude build the decks from both pools, shows them with Claude's analysis and tests them in Forge. The commands above need no Python packages: only the desktop app uses uv and PySide6.
 
 1. Install [uv](https://docs.astral.sh/uv/getting-started/installation/).
 2. In this folder, run `uv sync`. It downloads PySide6 (and Python 3.15 if you don't have it) and puts PySide6 in `.venv`.
@@ -65,9 +65,16 @@ uv run python -m desktop
 
 **New matchup** asks for a name, both pool files and optional notes for Claude. **Build decks** then makes the same Claude requests as the `build` command, billed to your API key. Keep the app open until it's done: closing it during a build loses the decks, and the request may still be billed. If a build fails, the matchup stays in the list, and you can build it again with the same or other pools, as long as it has no `plan.json` and nothing in its `decks` folder. The app never replaces decks that are there, not even ones the command line made; for new ones, make a new matchup. If other decks turn up in the matchup during a build, they stay, and the new ones are kept in a folder in it that the message names. Move that folder into the matchup folder to make it a matchup of its own.
 
+The **Test** tab of a matchup with decks plays one of your decks against one of theirs (full sim) or against the goldfish, one test at a time, with the number of games and Forges at once that you choose. The draw sim there needs no Forge: it shuffles a deck 10,000 times each on the play and on the draw and shows how often you can cast its spells on curve. It isn't saved.
+
+- **Cancel** stops Forge and keeps every finished batch. **Resume** then plays only the missing games, also after you restart the app. If the app says that it can't keep the number of games, enter it again after a restart, and for the goldfish set **New match for every game** as it was too.
+- **Start over** deletes the logs of that test's own batches and plays all its games again. Its old result stays until the new one is finished.
+- Closing the app during a test asks first. It then stops Forge, keeps the finished batches and closes.
+- A finished test updates the matchup's results files. Results of your other decks stay in them, unless those decks have changed since.
+
 **Chat about the decks** is at the right of the decks, or below them in a narrow window. Ask why a card is in or out, how a deck wins, how to play it, or what to bring in after game 1. Enter sends the question, and Shift+Enter starts a new line. Claude answers questions only: the chat never changes the decks. Each question, and each **Try again**, is a request to the Claude model in the settings, billed to your API key. It sends the whole conversation, both pools, Claude's analysis, and every deck with its cards and sideboard notes as they are in the files at that moment. If a request times out or is cut off, the app sends it once more, and you may be billed twice (see [If something goes wrong](#if-something-goes-wrong)). You can leave the matchup while Claude replies. If you close the app, that reply is lost and may still be billed. The conversation is kept in `chat.json` in the matchup's folder. In everything the chat sends to Claude, shows or saves, the app puts `[removed]` in the API key's place. A key that is already in `chat.json` is hidden on the page and not sent, and it leaves the file with the next question that is saved. To start a new conversation, move or rename `chat.json` while the matchup is closed. If something else moves or changes that file while you chat, for example a second window of the app, the app doesn't overwrite it. The page then shows the chat that's in the file now and, below it, the question or reply that couldn't be saved. Copy that if you want to keep it: it's gone when you close the app.
 
-A matchup is a folder in the matchup folder, named after it, with the same files as `--out`. So you can edit its `decks/*.dck` by hand, and test it with `sim` (its results then show in the app's list). If a deck's file is newer than the results, for example because you edited it, its old win rate is hidden until the next `sim`:
+A matchup is a folder in the matchup folder, named after it, with the same files as `--out`. So you can edit its `decks/*.dck` by hand, and test it with `sim` and `goldfish` too: the app and the commands go on with each other's finished batches and show each other's results. If a deck's file is newer than the results, for example because you edited it, its old win rate is hidden until the next test:
 
 ```
 python sealed_sim.py sim --out "<matchup folder>/Week 6" --forge <path to Forge jar> --games 1000
@@ -82,7 +89,7 @@ The app's two fonts, Cinzel and Cormorant Garamond, are included under the SIL O
 | `decks.md` | Every deck with its game plan and, for the opponent, how likely Claude thinks it is |
 | `decks/*.dck` | The Forge deck files |
 | `plan.json` | What the other commands and the desktop app read: Claude's analysis and, for each deck, its file, colors, likelihood, game plan and sideboard notes |
-| `matchup.json` | Desktop app only: where the two pool files are, and your notes for Claude. The pool files themselves aren't copied |
+| `matchup.json` | Desktop app only: where the two pool files are, your notes for Claude, and the number of games each test was last run for. The pool files themselves aren't copied |
 | `chat.json` | Desktop app only: your chat with Claude about the decks. The empty `chat.lock` next to it keeps two windows of the app from saving the chat at the same time |
 | `results.txt` / `results.csv` | Your win % in each matchup: the headline is the 50/50 blend of your win % on the play and on the draw, with a 95% range. Below it: on the play and on the draw, each with its range and game count, and all games together. If one side has no games, the headline is the all-games % instead, marked as such; that fallback needs at least one decided game, and a matchup with none shows n/a. Plus one number weighted by how likely each opponent deck is; it's n/a while any opponent deck with a likelihood above 0 has no decided games. `results.csv` adds the play, draw and blend columns after the existing ones |
 | `decks/goldfish.dck` | `goldfish` only: 40 Plains, the do-nothing deck your decks play against |
