@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDial
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
 import sealed_sim
-from desktop import look, matchups
+from desktop import look, matchups, sim_tab, sims
 from desktop.matchup_page import MatchupPage, Task, add_row, has_key, heading, key_notice
 from sealed_sim import SimError
 
@@ -339,6 +339,8 @@ class MainWindow(QMainWindow):
         self.build = build
         self.building = None  # the Task of the build that is running; only one at a time
         self.errors = {}  # {matchup folder: what went wrong in its last build}, while the app runs
+        self.testing = None  # the sim_tab.Run that is running; only one at a time
+        self.tested = {}  # {matchup folder: (plan, test, what went wrong) of its last test}, while the app runs
         self.leaving = False
         self.setWindowTitle("Sealed deck sim")
         self.setMinimumWidth(560)
@@ -360,6 +362,7 @@ class MainWindow(QMainWindow):
     def open_settings(self):
         dialog = SettingsDialog(self.new_settings, self)
         dialog.accepted.connect(lambda: self.list.refresh(self.matchup_folder()))
+        dialog.accepted.connect(lambda: self.page and self.page.tests and self.page.tests.look_up())
         dialog.open()
 
     def show_page(self, page):
@@ -382,6 +385,7 @@ class MainWindow(QMainWindow):
         page.back.connect(self.show_list)
         page.build.connect(lambda setup: self.start_build(path, setup))
         page.change.connect(lambda: self.edit_matchup(path))
+        self.add_tests(page)
         self.show_page(page)
         page.setFocus()
 
@@ -409,22 +413,80 @@ class MainWindow(QMainWindow):
         self.open_matchup(path)
         look.announce(self.page, error or "The decks are built")
 
+    def add_tests(self, page):
+        """Add the Test tab. It's off until there are decks, and open if this matchup is being tested now."""
+        run = self.testing if self.testing and self.testing.path == page.path else None
+        plan = run.plan if run else page.plan
+        page.tests = None
+        if plan and plan["mine"]:
+            tested, *last = self.tested.get(page.path, (None,))
+            page.tests = sim_tab.SimTab(page.path, plan, lambda: self.new_settings().value("forge_jar", "", str),
+                                        self.testing, last if tested == plan else None)
+            page.tests.start.connect(self.start_test)
+            page.tests.open_settings.connect(self.open_settings)
+        page.tabs.setTabEnabled(page.tabs.addTab(page.tests or QWidget(), "Test"), bool(page.tests))
+        if run:
+            page.tabs.setCurrentWidget(page.tests)
+            page.setFocusProxy(page.tests.cancel_button)
+
+    def start_test(self, test, start_over):
+        tab = self.page.tests
+        self.testing = run = sim_tab.Run(tab.path, tab.plan, test)
+        run.finished.connect(self.finish_test)
+        tab.follow(run)
+        run.start(sims.run, run.path, run.plan, test, tab.forge(), start_over, run.cancel, run.step.emit)
+        look.announce(self, f"Test started: {tab.title()}")
+
+    def finish_test(self):
+        run, self.testing = self.testing, None
+        self.tested[run.path] = run.plan, run.test, run.error
+        if self.leaving:
+            self.close()
+            return
+        if not self.page:
+            self.list.refresh(self.matchup_folder())
+        elif self.page.tests:
+            self.page.tests.run_ended(run.error)
+        ended = "is finished" if run.result else "has stopped"
+        if run.error:
+            ended = f"failed. {run.error.partition('\n')[0]}"
+        look.announce(self, f"The test of {run.path.name} {ended}")
+
     def closeEvent(self, event):
-        if not self.building or self.leaving:
+        if not self.testing and (self.leaving or not self.building):
             super().closeEvent(event)
             return
         event.ignore()
+        if self.leaving:  # it closes when Forge has ended
+            return
+        texts, stay = [], "Keep building"
+        if self.building:
+            texts.append("Claude is still building decks. If you close the app now, the decks are lost, and the "
+                         "request to Claude may still be billed to your API key.")
+        if self.testing:
+            texts.append(f"{self.testing.path.name} is still being tested. If you close the app now, the test stops. "
+                         "The finished games are kept, so you can resume it later.")
+            stay = "Keep the app open" if self.building else "Keep testing"
         question = QMessageBox(QMessageBox.Icon.Warning, "Close the app?",
-                               "Claude is still building decks. If you close the app now, the decks are lost, and the "
-                               "request to Claude may still be billed to your API key.",
+                               "\n\n".join(texts),
                                QMessageBox.StandardButton.Close | QMessageBox.StandardButton.Cancel, self)
+        question.setTextFormat(Qt.TextFormat.PlainText)  # it can have a matchup's name in it
         question.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        question.button(QMessageBox.StandardButton.Cancel).setText("Keep building")
+        question.button(QMessageBox.StandardButton.Cancel).setText(stay)
         question.setDefaultButton(QMessageBox.StandardButton.Cancel)
         question.button(QMessageBox.StandardButton.Close).clicked.connect(self.leave)
         question.open()
 
     def leave(self):
-        """Close the window during a build. Its thread is a daemon thread, so it ends with the app."""
+        """Close the window during a build or a test. A build's thread is a daemon thread, so it ends with the app.
+        A test is stopped first, and finish_test closes the window when Forge has ended."""
         self.leaving = True
-        self.close()
+        if not self.testing:
+            self.close()
+            return
+        self.testing.cancel.set()
+        self.setWindowTitle("Stopping the test...")
+        self.stack.setEnabled(False)
+        self.menuBar().setEnabled(False)
+        if self.page and self.page.tests:
+            self.page.tests.show_stopping()

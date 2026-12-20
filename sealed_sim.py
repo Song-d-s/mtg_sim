@@ -669,6 +669,27 @@ def has_every_game(text, games):
     return sorted(numbers) == list(range(1, games + 1))
 
 
+def batch_command(job, base_cmd, deck_dir, args):
+    cmd = base_cmd + ["sim", "-D", str(deck_dir.resolve()), "-d", job["first"], job["second"],
+                      "-n", str(job["games"]), "-f", args.format]
+    if args.game_timeout:
+        cmd += ["-c", str(args.game_timeout)]
+    return cmd
+
+
+def finished_log(job, fingerprint):
+    """The text of the batch's log if a run can reuse it, else None."""
+    if fingerprint and job["log"].exists():
+        text = job["log"].read_text(encoding="utf-8", errors="replace")
+        # Reuse only a log from this exact batch that has a result for every game.
+        if text.partition("\n")[0] == fingerprint and has_every_game(text, job["games"]):
+            wins, draws = parse_log(text)
+            # parse_log scores only seats 1 and 2; any other winner means a game is missing.
+            if sum(wins.values()) + draws == job["games"]:
+                return text
+    return None
+
+
 # Held while a Forge process starts and while a stopping run ends them, so none is missed.
 _LAUNCH_LOCK = threading.Lock()
 # How often a wait wakes to check whether the run is stopping (short waits also let Ctrl+C in on Windows).
@@ -729,19 +750,11 @@ def run_batch(job, base_cmd, cwd, deck_dir, args, stopped, live, halt):
     time limit, halt() stops the whole run and SimError is raised.
     """
     log_path = job["log"]
-    cmd = base_cmd + ["sim", "-D", str(deck_dir.resolve()), "-d", job["first"], job["second"],
-                      "-n", str(job["games"]), "-f", args.format]
-    if args.game_timeout:
-        cmd += ["-c", str(args.game_timeout)]
+    cmd = batch_command(job, base_cmd, deck_dir, args)
     fingerprint = batch_fingerprint(cmd, deck_dir, job)
-    if fingerprint and log_path.exists() and not args.fresh:
-        text = log_path.read_text(encoding="utf-8", errors="replace")
-        # Reuse only a log from this exact batch that has a result for every game.
-        if text.partition("\n")[0] == fingerprint and has_every_game(text, job["games"]):
-            wins, draws = parse_log(text)
-            # parse_log scores only seats 1 and 2; any other winner means a game is missing.
-            if sum(wins.values()) + draws == job["games"]:
-                return job, wins, draws, 0.0, True, parse_games(text)
+    text = None if args.fresh else finished_log(job, fingerprint)
+    if text is not None:
+        return job, *parse_log(text), 0.0, True, parse_games(text)
     start = time.time()
     with _LAUNCH_LOCK:
         if stopped():
@@ -794,23 +807,9 @@ def run_batch(job, base_cmd, cwd, deck_dir, args, stopped, live, halt):
     return job, wins, draws, time.time() - start, False, games
 
 
-def run_sim(plan, pairs, args, progress=None, cancel=None, log_prefix=""):
-    """Play plan["mine"][i] vs plan["theirs"][j] in Forge for each (i, j) in pairs.
-
-    One test game per pair runs first; a pair whose game reports no result raises SimError.
-    log_prefix starts every log file name, so another command's logs never overwrite or get reused as sim's.
-    progress(done_games, total_games, job, cached, eta_secs) is called after each finished batch.
-    Setting the cancel event stops the run: no new batch starts and the Forge processes it started
-    are killed; finished batch logs stay for a resume. Any error or Ctrl+C stops it the same way.
-    Returns the stats for report(), or None if cancelled. report() expects stats for every pair in
-    the plan: a pair left out shows as 0 games.
-    """
-    out_dir = Path(args.out)
-    deck_dir, log_dir = out_dir / "decks", out_dir / "logs"
-    log_dir.mkdir(exist_ok=True)
-    base_cmd, cwd = forge_command(args.forge, args.java_mem)
-    cancel = cancel or threading.Event()
-
+def plan_batches(plan, pairs, args, log_prefix):
+    """run_sim's batches for the pairs, and the test game of each pair."""
+    log_dir = Path(args.out) / "logs"
     # Each matchup is split into batches; seat order alternates so neither deck
     # always sits in the same seat.
     jobs, probes = [], []
@@ -830,7 +829,39 @@ def run_sim(plan, pairs, args, progress=None, cancel=None, log_prefix=""):
                 probes.append(dict(jobs[-1], games=1, log=log_dir / f"{log_prefix}probe_m{i + 1}_o{j + 1}.log"))
             remaining -= n
             k += 1
+    return jobs, probes
 
+
+def finished_games(plan, pairs, args, log_prefix=""):
+    """How many of the games run_sim would play it can take from earlier logs. Never starts Forge."""
+    base_cmd, _ = forge_command(args.forge, args.java_mem)
+    deck_dir, games = Path(args.out) / "decks", 0
+    for job in plan_batches(plan, pairs, args, log_prefix)[0]:
+        fingerprint = batch_fingerprint(batch_command(job, base_cmd, deck_dir, args), deck_dir, job)
+        if finished_log(job, fingerprint) is not None:
+            games += job["games"]
+    return games
+
+
+def run_sim(plan, pairs, args, progress=None, cancel=None, log_prefix="", ready=None):
+    """Play plan["mine"][i] vs plan["theirs"][j] in Forge for each (i, j) in pairs.
+
+    One test game per pair runs first; a pair whose game reports no result raises SimError.
+    log_prefix starts every log file name, so another command's logs never overwrite or get reused as sim's.
+    ready() is called once all test games have passed, before the first batch.
+    progress(done_games, total_games, job, cached, eta_secs) is called after each finished batch. eta_secs is 0
+    until a batch was played: one from an earlier log takes no time, so it tells nothing.
+    Setting the cancel event stops the run: no new batch starts and the Forge processes it started
+    are killed; finished batch logs stay for a resume. Any error or Ctrl+C stops it the same way.
+    Returns the stats for report(), or None if cancelled. report() expects stats for every pair in
+    the plan: a pair left out shows as 0 games.
+    """
+    out_dir = Path(args.out)
+    deck_dir, log_dir = out_dir / "decks", out_dir / "logs"
+    log_dir.mkdir(exist_ok=True)
+    base_cmd, cwd = forge_command(args.forge, args.java_mem)
+    cancel = cancel or threading.Event()
+    jobs, probes = plan_batches(plan, pairs, args, log_prefix)
     ending, live = threading.Event(), []
 
     def stopped():
@@ -865,13 +896,15 @@ def run_sim(plan, pairs, args, progress=None, cancel=None, log_prefix=""):
             if cancel.is_set():
                 return None
             print(f"  OK - one game (plus Forge start-up) took {slowest:.0f}s.")
+            if ready:
+                ready()
 
             total_games = sum(j["games"] for j in jobs)
             print(f"Running {total_games} games in {len(jobs)} batches with {args.workers} worker(s). "
                   f"Logs go to {log_dir}. Stop with Ctrl+C; re-running resumes from finished batches.")
 
             stats = {}
-            done_games, started = 0, time.time()
+            done_games, played_games, started = 0, 0, time.time()
             for job, wins, draws, secs, cached, games in finished(jobs, args):
                 s = stats.setdefault((job["i"], job["j"]), dict(EMPTY_STATS, tally=Counter()))
                 me_seat = job["me_seat"]
@@ -889,8 +922,10 @@ def run_sim(plan, pairs, args, progress=None, cancel=None, log_prefix=""):
                         s[side + "_games"] += 1
                         s[side + "_wins"] += g["winner"] == me_seat
                 done_games += job["games"]
+                if not cached:
+                    played_games += job["games"]
                 elapsed = time.time() - started
-                eta = elapsed / done_games * (total_games - done_games) if done_games else 0
+                eta = elapsed / played_games * (total_games - done_games) if played_games else 0
                 if progress:
                     progress(done_games, total_games, job, cached, eta)
             return None if cancel.is_set() else stats
@@ -992,6 +1027,15 @@ def report(plan, stats, out_dir):
     print(f"\nSaved {out_dir / 'results.txt'} and {out_dir / 'results.csv'}")
 
 
+# The layout write_decks uses.
+GOLDFISH_DECK = "[metadata]\nName=Goldfish\n[Main]\n40 Plains\n[Sideboard]\n"
+
+
+def goldfish_plan(plan):
+    """The plan for run_sim that has each of my decks play the goldfish."""
+    return {"mine": plan["mine"], "theirs": [{"label": "Goldfish", "file": "goldfish.dck", "likelihood": 1}]}
+
+
 def cmd_goldfish(args):
     """Play each of my decks against 40 Plains that do nothing, and report the turns each took to win."""
     out_dir = Path(args.out)
@@ -1001,10 +1045,8 @@ def cmd_goldfish(args):
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
     deck_dir = out_dir / "decks"
     deck_dir.mkdir(exist_ok=True)
-    # The layout write_decks uses.
-    (deck_dir / "goldfish.dck").write_text("[metadata]\nName=Goldfish\n[Main]\n40 Plains\n[Sideboard]\n",
-                                           encoding="utf-8")
-    plan = {"mine": plan["mine"], "theirs": [{"label": "Goldfish", "file": "goldfish.dck", "likelihood": 1}]}
+    (deck_dir / "goldfish.dck").write_text(GOLDFISH_DECK, encoding="utf-8")
+    plan = goldfish_plan(plan)
 
     def show(done_games, total_games, job, cached, eta):
         note = " (from earlier run)" if cached else ""
@@ -1088,7 +1130,8 @@ def positive_int(text):
     return value
 
 
-def main():
+def parser():
+    """The command line's parser. The desktop app takes its tests' options from it, so both play the same games."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="command", required=True)
 
@@ -1123,7 +1166,11 @@ def main():
         if name == "import":
             p.add_argument("--reply", required=True, help="file holding the JSON reply from Claude")
 
-    args = ap.parse_args()
+    return ap
+
+
+def main():
+    args = parser().parse_args()
     try:
         if args.command == "build":
             cmd_build(args)

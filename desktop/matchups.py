@@ -22,6 +22,7 @@ from sealed_sim import SimError
 SETUP = {"my_pool": "", "opponent_pool": "", "notes": ""}  # matchup.json's keys; it may hold others
 # A build's files besides plan.json and the decks. A later build replaces them.
 FILES = ("card_cache.json", "pools.json", "claude_reply.json", "decks.md")
+RESULTS = {"sim": ("results.csv", "results.txt"), "goldfish": ("goldfish.csv", "goldfish.txt")}  # a test's files
 LOG_RE = re.compile(r"m(\d+)_o(\d+)_b\d+\.log")  # a batch log of sim, not of a test game or of goldfish
 
 
@@ -76,27 +77,16 @@ def read_matchup(path, changed):
 def latest_result(path):
     """(win rate, pair) of the pair tested last: the one with the newest batch log that results.csv can include.
     (None, "") if several are tested and no log tells, or None if the decks as they are now have no result."""
-    results = path / "results.csv"
-    if not results.exists():
-        return None
-    saved = results.stat().st_mtime
-    if saved < (path / "plan.json").stat().st_mtime:
-        return None
-    plan = read_plan(path)
-    mine, theirs = ([deck["label"] if unchanged_since(saved, path, deck["file"]) else None for deck in plan[side]]
-                    for side in ("mine", "theirs"))
     tested = {}  # by the pair's numbers in its log names
-    with open(results, newline="", encoding="utf-8") as fh:
-        for row in csv.DictReader(fh):
-            me, opp = row["my_deck"], row["opponent_deck"]
-            if me in mine and opp in theirs and int(row["my_wins"]) + int(row["opp_wins"]) > 0:
-                rate = float(row.get("blend_win_pct") or row["win_pct"])
-                if not 0 <= rate <= 1:
-                    raise ValueError("not a win rate")
-                tested[mine.index(me) + 1, theirs.index(opp) + 1] = rate, f"{me} against {opp}"
+    for (i, j), row in pair_rows(path, read_plan(path)).items():
+        if int(row["my_wins"]) + int(row["opp_wins"]) > 0:
+            rate = float(row.get("blend_win_pct") or row["win_pct"])
+            if not 0 <= rate <= 1:
+                raise ValueError("not a win rate")
+            tested[i + 1, j + 1] = rate, f"{row['my_deck']} against {row['opponent_deck']}"
     if len(tested) < 2:
         return next(iter(tested.values()), None)
-    played = {}
+    saved, played = (path / "results.csv").stat().st_mtime, {}
     for log in (path / "logs").glob("m*.log"):
         m = LOG_RE.fullmatch(log.name)
         pair = m and (int(m[1]), int(m[2]))
@@ -105,6 +95,34 @@ def latest_result(path):
             played[pair] = max(played.get(pair, when), when)
     latest = [pair for pair, when in played.items() if when == max(played.values())]
     return tested[latest[0]] if len(latest) == 1 else (None, "")
+
+
+def pair_rows(path, plan):
+    """{(my deck, their deck): its row in results.csv}, by the decks' places in the plan. See read_rows."""
+    return read_rows(path, "results.csv", ("my_deck", "opponent_deck"), {
+        (i, j): ((me["label"], opp["label"]), [me["file"], opp["file"]])
+        for i, me in enumerate(plan["mine"]) for j, opp in enumerate(plan["theirs"])})
+
+
+def read_rows(path, name, columns, places):
+    """{place: row} of a results file, for every place whose decks are still as they were when it was written.
+
+    places is {place: (what its row has in these columns, its deck files)}, in the order the engine writes them, which
+    tells decks with the same name apart. Rows that don't fit them are left out. A damaged file raises any error."""
+    file, rows, named = path / name, {}, {}
+    if not file.exists():
+        return {}
+    saved = file.stat().st_mtime
+    if saved < (path / "plan.json").stat().st_mtime:
+        return {}
+    with open(file, newline="", encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            rows.setdefault(tuple(row[column] for column in columns), []).append(row)
+    for place, (names, _) in places.items():
+        named.setdefault(names, []).append(place)
+    return {place: row for names, same in named.items() if len(rows.get(names, ())) == len(same)
+            for place, row in zip(same, rows[names])
+            if all(unchanged_since(saved, path, deck) for deck in places[place][1])}
 
 
 def unchanged_since(when, path, file):
@@ -176,8 +194,8 @@ def read_setup(path):
     return {key: str(saved.get(key) or "") for key in SETUP}
 
 
-def save_setup(path, **setup):
-    """Save the pool files and notes in matchup.json. Keys this version doesn't know stay."""
+def save_setup(path, /, **setup):
+    """Save the pool files and notes, or other keys, in matchup.json. Keys this version doesn't know stay."""
     file = path / "matchup.json"
     replace_file(file, json.dumps(read_own(file) | setup, indent=2).encode())
 
@@ -191,7 +209,7 @@ def count_cards(pool, path=None):
 
 def check_pool(pool, path):
     """SimError if a pool is a file that the app writes in this matchup, under any name: it would be lost."""
-    for name in ("matchup.json", *FILES, "plan.json"):
+    for name in ("matchup.json", *FILES, "plan.json", *RESULTS["sim"], *RESULTS["goldfish"]):
         with contextlib.suppress(OSError, ValueError):  # one of them isn't there
             if os.path.samefile(pool, path / name):
                 raise SimError(f"{Path(pool).name} can't be a pool: it's the same file as {name} in {path.name}, which "

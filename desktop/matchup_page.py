@@ -57,7 +57,7 @@ class Task(QObject):
 def add_row(form, title, field, line=None):
     """Add a field with its label above it. line is the layout the field is in, if it shares its line.
     Returns the row's layout, for anything below the field."""
-    label = QLabel(title)
+    label = QLabel(title, textFormat=Qt.TextFormat.PlainText)
     label.setBuddy(field)
     row = QVBoxLayout(spacing=4)
     row.addWidget(label)
@@ -122,6 +122,7 @@ class MatchupPage(QWidget):
     def __init__(self, path, error="", building=False):
         super().__init__()
         self.path = path
+        self.plan = None  # what read_plan returned, if there are decks
         self.build_button = self.change_button = None  # only while there are no decks
         self.reached, self.pool_text = None, ""
 
@@ -178,6 +179,7 @@ class MatchupPage(QWidget):
         except SimError as damaged:
             error = "\n".join(filter(None, (error, str(damaged))))
         else:
+            self.plan = plan
             title = "Claude's analysis"
             self.add_row(title, look.plain_label(title), opens=lambda: self.show_view(
                 look.Heading(title), self.paragraph(plan["analysis"])))
